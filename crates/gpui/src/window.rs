@@ -7848,10 +7848,14 @@ impl Window {
         self.prompt.is_some()
     }
 
-    /// Whether pressing `keystroke` alone would dispatch an action in the current key
-    /// context. Only complete single-keystroke bindings count, so an incomplete chord
-    /// prefix does not shadow text input.
-    fn is_keystroke_bound(&self, keystroke: &Keystroke, cx: &App) -> bool {
+    /// Whether the focused key context has a complete single-keystroke binding. An
+    /// incomplete chord prefix does not shadow text input.
+    fn is_keystroke_bound(&mut self, keystroke: &Keystroke, cx: &mut App) -> bool {
+        // Match dispatch_key_event: focus and key contexts can change between frames.
+        if self.invalidator.is_dirty() {
+            self.draw(cx).clear(cx);
+        }
+
         let keymap = cx.keymap.borrow();
         let (bindings, _) = keymap.bindings_for_input(&[keystroke], &self.context_stack());
         !bindings.is_empty()
