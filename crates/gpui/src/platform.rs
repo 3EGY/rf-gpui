@@ -1335,6 +1335,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
+    /// Registers a callback asked whether a key press alone is bound to an action in the
+    /// window's current key context, without dispatching anything.
+    ///
+    /// Platforms use this to let an exact keybinding take precedence over the text a
+    /// keystroke would produce. On macOS `option-shift-l` produces `Ò`, and an active CJK
+    /// input source commits that character before keybindings are ever matched.
+    fn on_keybinding_query(&self, _callback: Box<dyn FnMut(&Keystroke) -> bool>) {}
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     /// Registers the callback invoked when [`Self::visibility`] changes. Only
     /// transitions are reported; the callback runs on the main thread outside

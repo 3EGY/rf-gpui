@@ -2618,6 +2618,16 @@ impl Window {
                     .unwrap_or(DispatchEventResult::default())
             })
         });
+        platform_window.on_keybinding_query({
+            let mut cx = cx.to_async();
+            Box::new(move |keystroke| {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        window.is_keystroke_bound(keystroke, cx)
+                    })
+                    .unwrap_or(false)
+            })
+        });
         platform_window.on_hit_test_window_control({
             let mut cx = cx.to_async();
             Box::new(move || {
@@ -7836,6 +7846,15 @@ impl Window {
     /// [`App::set_prompt_builder`]), not for platform-native prompt dialogs.
     pub fn has_active_prompt(&self) -> bool {
         self.prompt.is_some()
+    }
+
+    /// Whether pressing `keystroke` alone would dispatch an action in the current key
+    /// context. Only complete single-keystroke bindings count, so an incomplete chord
+    /// prefix does not shadow text input.
+    fn is_keystroke_bound(&self, keystroke: &Keystroke, cx: &App) -> bool {
+        let keymap = cx.keymap.borrow();
+        let (bindings, _) = keymap.bindings_for_input(&[keystroke], &self.context_stack());
+        !bindings.is_empty()
     }
 
     /// Returns the current context stack.

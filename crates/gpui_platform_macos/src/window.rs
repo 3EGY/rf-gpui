@@ -676,6 +676,7 @@ struct MacWindowState {
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
+    keybinding_query: Option<Box<dyn FnMut(&Keystroke) -> bool>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     // `None` until a callback is registered, so notifications during
@@ -1199,6 +1200,7 @@ impl MacWindow {
                     renderer,
                     request_frame_callback: None,
                     event_callback: None,
+                    keybinding_query: None,
                     activate_callback: None,
                     visibility_callback: None,
                     last_visibility: None,
@@ -2162,6 +2164,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().event_callback = Some(callback);
     }
 
+    fn on_keybinding_query(&self, callback: Box<dyn FnMut(&Keystroke) -> bool>) {
+        self.0.as_ref().lock().keybinding_query = Some(callback);
+    }
+
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.as_ref().lock().activate_callback = Some(callback);
     }
@@ -3057,8 +3063,26 @@ extern "C" fn handle_key_event(
                 })
                 .unwrap_or(false);
 
+            // With a CJK input source active, printable Option combos are committed by the IME
+            // as layout characters (`option-shift-l` -> `Ò`) and never reach keybinding
+            // matching. Let an exact binding win instead. Only Option combos are checked so
+            // that plain letters keep going to the IME for composition.
+            //
+            // The query is taken out of the state before being called: it dispatches through
+            // GPUI, which locks the window state again.
+            let has_exact_binding = is_ime_printable_key
+                && key_down_event.keystroke.modifiers.alt
+                && {
+                    let mut query = window_state.as_ref().lock().keybinding_query.take();
+                    let bound = query
+                        .as_mut()
+                        .is_some_and(|query| query(&key_down_event.keystroke));
+                    window_state.as_ref().lock().keybinding_query = query;
+                    bound
+                };
+
             if is_composing
-                || is_ime_printable_key
+                || (is_ime_printable_key && !has_exact_binding)
                 || (key_down_event.keystroke.key_char.is_none()
                     && !key_down_event.keystroke.modifiers.control
                     && !key_down_event.keystroke.modifiers.function
