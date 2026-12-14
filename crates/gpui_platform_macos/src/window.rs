@@ -2988,6 +2988,35 @@ fn is_ime_input_source_active(_: MainThreadMarker) -> bool {
     }
 }
 
+fn should_send_key_to_ime_first(
+    keystroke: &Keystroke,
+    is_composing: bool,
+    ime_prefers_printable_keys: impl FnOnce() -> bool,
+    has_exact_binding: impl FnOnce() -> bool,
+) -> bool {
+    if is_composing {
+        return true;
+    }
+
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.function || modifiers.platform {
+        // The IME can consume shortcuts like Cmd+` on dead-key layouts.
+        return false;
+    }
+
+    match keystroke.key_char.as_deref() {
+        // A candidate menu can use arrows or Esc even without marked text.
+        None => true,
+        Some(text) => {
+            // Plain letters must reach the IME so bindings like `j j` don't
+            // interrupt composition. An exact Option binding can go first.
+            text.chars().all(|character| !character.is_control())
+                && ime_prefers_printable_keys()
+                && !(modifiers.alt && has_exact_binding())
+        }
+    }
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3033,61 +3062,28 @@ extern "C" fn handle_key_event(
                     .flatten()
                     .is_some();
 
-            // If we're composing, send the key to the input handler first;
-            // otherwise we only send to the input handler if we don't have a matching binding.
-            // The input handler may call `do_command_by_selector` if it doesn't know how to handle
-            // a key. If it does so, it will return YES so we won't send the key twice.
-            // We also do this for non-printing keys (like arrow keys and escape) as the IME menu
-            // may need them even if there is no marked text;
-            // however we skip keys with control or the input handler adds control-characters to the buffer.
-            // and keys with function, as the input handler swallows them.
-            // and keys with platform (Cmd), so that Cmd+key events (e.g. Cmd+`) are not
-            // consumed by the IME on non-QWERTY / dead-key layouts.
-            // We also send printable keys to the IME first when an IME input source (e.g. Japanese,
-            // Korean, Chinese) is active and the input handler accepts text input. This prevents
-            // multi-stroke keybindings like `jj` from intercepting keys that the IME should compose
-            // (e.g. typing 'ji' should produce 'じ', not 'jい'). If the IME doesn't handle the key,
-            // it calls `doCommandBySelector:` which routes it back to keybinding matching.
-            let is_ime_printable_key = !is_composing
-                && key_down_event
-                    .keystroke
-                    .key_char
-                    .as_ref()
-                    .is_some_and(|key_char| key_char.chars().all(|c| !c.is_control()))
-                && !key_down_event.keystroke.modifiers.control
-                && !key_down_event.keystroke.modifiers.function
-                && !key_down_event.keystroke.modifiers.platform
-                && main_thread_marker().is_some_and(is_ime_input_source_active)
-                && with_input_handler(this, |input_handler| {
-                    input_handler.query_prefers_ime_for_printable_keys()
-                })
-                .unwrap_or(false);
-
-            // With a CJK input source active, printable Option combos are committed by the IME
-            // as layout characters (`option-shift-l` -> `Ò`) and never reach keybinding
-            // matching. Let an exact binding win instead. Only Option combos are checked so
-            // that plain letters keep going to the IME for composition.
-            //
-            // The query is taken out of the state before being called: it dispatches through
-            // GPUI, which locks the window state again.
-            let has_exact_binding = is_ime_printable_key
-                && key_down_event.keystroke.modifiers.alt
-                && {
-                    let mut query = window_state.as_ref().lock().keybinding_query.take();
-                    let bound = query
-                        .as_mut()
-                        .is_some_and(|query| query(&key_down_event.keystroke));
-                    window_state.as_ref().lock().keybinding_query = query;
+            if should_send_key_to_ime_first(
+                &key_down_event.keystroke,
+                is_composing,
+                || {
+                    main_thread_marker().is_some_and(is_ime_input_source_active)
+                        && with_input_handler(this, |input_handler| {
+                            input_handler.query_prefers_ime_for_printable_keys()
+                        })
+                        .unwrap_or(false)
+                },
+                || {
+                    // The query can redraw and re-enter the platform window.
+                    let Some(mut query) = window_state.as_ref().lock().keybinding_query.take()
+                    else {
+                        return false;
+                    };
+                    let bound = query(&key_down_event.keystroke);
+                    window_state.as_ref().lock().keybinding_query = Some(query);
                     bound
-                };
-
-            if is_composing
-                || (is_ime_printable_key && !has_exact_binding)
-                || (key_down_event.keystroke.key_char.is_none()
-                    && !key_down_event.keystroke.modifiers.control
-                    && !key_down_event.keystroke.modifiers.function
-                    && !key_down_event.keystroke.modifiers.platform)
-            {
+                },
+            ) {
+                // If the IME calls doCommandBySelector:, that callback does the key dispatch.
                 {
                     let mut lock = window_state.as_ref().lock();
                     lock.keystroke_for_do_command = Some(key_down_event.keystroke.clone());
@@ -4474,6 +4470,31 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_key_routing_prefers_exact_option_bindings_only_outside_composition() {
+        for (key, character, is_composing, matching_binding, ime_first) in [
+            ("alt-shift-l", Some("Ò"), false, Some(true), false),
+            ("alt-shift-l", Some("Ò"), false, Some(false), true),
+            ("alt-shift-l", Some("Ò"), true, None, true),
+            ("l", Some("l"), false, None, true),
+            ("left", None, false, None, true),
+            ("cmd-l", None, false, None, false),
+        ] {
+            let mut keystroke = Keystroke::parse(key).expect("valid key");
+            keystroke.key_char = character.map(str::to_owned);
+            assert_eq!(
+                should_send_key_to_ime_first(
+                    &keystroke,
+                    is_composing,
+                    || true,
+                    || matching_binding.expect("no lookup expected for this key"),
+                ),
+                ime_first,
+                "{key} with composition={is_composing} and binding={matching_binding:?}"
+            );
+        }
+    }
 
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {

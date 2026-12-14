@@ -1,8 +1,8 @@
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
+    HeadlessAtlas, KeyDownEvent, Keystroke, NativeViewId, Pixels, Platform, PlatformAtlas,
+    PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
     TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
@@ -40,6 +40,7 @@ pub(crate) struct TestWindowState {
     native_view_focused_callback: Option<Box<dyn FnMut(NativeViewId)>>,
     key_down_before_native_view_callback: Option<Box<dyn FnMut(KeyDownEvent) -> bool>>,
     input_callback: Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>,
+    keybinding_query: Option<Box<dyn FnMut(&Keystroke) -> bool>>,
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
@@ -135,6 +136,7 @@ impl TestWindow {
             close_callback: None,
             hit_test_window_control_callback: None,
             input_callback: None,
+            keybinding_query: None,
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
             visibility_callback: None,
@@ -377,6 +379,16 @@ impl TestWindow {
         drop(lock);
         callback(options);
         self.0.lock().request_frame_callback = Some(callback);
+    }
+
+    /// Queries the window as a platform would before offering a key to the IME.
+    pub fn simulate_keybinding_query(&self, keystroke: &Keystroke) -> bool {
+        let Some(mut query) = self.0.lock().keybinding_query.take() else {
+            return false;
+        };
+        let bound = query(keystroke);
+        self.0.lock().keybinding_query = Some(query);
+        bound
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
@@ -627,6 +639,10 @@ impl PlatformWindow for TestWindow {
 
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
         self.0.lock().input_callback = Some(callback)
+    }
+
+    fn on_keybinding_query(&self, callback: Box<dyn FnMut(&Keystroke) -> bool>) {
+        self.0.lock().keybinding_query = Some(callback);
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {

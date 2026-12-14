@@ -11744,6 +11744,85 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_option_keybinding_query_uses_focus_before_the_next_frame(cx: &mut TestAppContext) {
+        use crate::KeyBinding;
+
+        actions!(window_test, [OptionShortcut]);
+
+        struct ShortcutView {
+            input_focus: FocusHandle,
+            editor_focus: FocusHandle,
+            editor_open: bool,
+            action_count: usize,
+        }
+
+        impl Render for ShortcutView {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let (context, focus) = if self.editor_open {
+                    ("Editor", &self.editor_focus)
+                } else {
+                    ("Input", &self.input_focus)
+                };
+                div().child(div().key_context(context).track_focus(focus).on_action(
+                    cx.listener(|view, _: &OptionShortcut, _, _| view.action_count += 1),
+                ))
+            }
+        }
+
+        cx.update(|cx| {
+            cx.bind_keys([
+                KeyBinding::new("alt-shift-l", OptionShortcut, Some("Editor")),
+                KeyBinding::new("alt-shift-o x", OptionShortcut, Some("Editor")),
+            ]);
+        });
+        let window = cx.add_window(|window, cx| {
+            let input_focus = cx.focus_handle();
+            window.focus(&input_focus, cx);
+            ShortcutView {
+                input_focus,
+                editor_focus: cx.focus_handle(),
+                editor_open: false,
+                action_count: 0,
+            }
+        });
+        let mut platform_window = cx.test_window(window.into());
+        let mut keystroke = Keystroke::parse("alt-shift-l").expect("valid shortcut");
+        keystroke.key_char = Some("Ò".into());
+        assert!(!platform_window.simulate_keybinding_query(&keystroke));
+
+        // Test mode redraws during effect flushing. Leave the old frame in place
+        // so the platform query has to pick up the newly focused editor itself.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        window
+            .update(cx, |view, window, cx| {
+                view.editor_open = true;
+                window.focus(&view.editor_focus, cx);
+                cx.notify();
+            })
+            .expect("open editor in the test window");
+        assert!(
+            platform_window.simulate_keybinding_query(&keystroke),
+            "the pre-IME query must see the newly focused editor"
+        );
+        let prefix = Keystroke::parse("alt-shift-o").expect("valid chord prefix");
+        assert!(!platform_window.simulate_keybinding_query(&prefix));
+        window
+            .update(cx, |view, _, _| assert_eq!(view.action_count, 0))
+            .expect("the lookup must not dispatch an action");
+
+        assert!(
+            platform_window.simulate_input(PlatformInput::KeyDown(KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            }))
+        );
+        window
+            .update(cx, |view, _, _| assert_eq!(view.action_count, 1))
+            .expect("the editor handles the shortcut");
+    }
+
+    #[gpui::test]
     fn test_standalone_modifier_sequence_timeout_and_recovery(cx: &mut TestAppContext) {
         use crate::{KeyBinding, Modifiers};
 
