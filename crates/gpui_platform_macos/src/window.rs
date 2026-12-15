@@ -3077,7 +3077,7 @@ fn is_ime_input_source_active(_: MainThreadMarker) -> bool {
 fn should_send_key_to_ime_first(
     keystroke: &Keystroke,
     is_composing: bool,
-    prefers_ime: impl FnOnce(&Keystroke) -> bool,
+    prefers_ime: impl FnOnce(Option<&Keystroke>) -> bool,
 ) -> bool {
     if is_composing {
         return true;
@@ -3093,7 +3093,10 @@ fn should_send_key_to_ime_first(
         // A candidate menu can use arrows or Esc even without marked text.
         None => true,
         Some(text) => {
-            text.chars().all(|character| !character.is_control()) && prefers_ime(keystroke)
+            // Only Option shortcuts can override the IME. Plain letters must
+            // still reach it even if the application binds them.
+            text.chars().all(|character| !character.is_control())
+                && prefers_ime(modifiers.alt.then_some(keystroke))
         }
     }
 }
@@ -3143,10 +3146,11 @@ extern "C" fn handle_key_event(
                     .flatten()
                     .is_some();
 
-            if should_send_key_to_ime_first(&key_down_event.keystroke, is_composing, |keystroke| {
+            if should_send_key_to_ime_first(&key_down_event.keystroke, is_composing, |shortcut| {
                 main_thread_marker().is_some_and(is_ime_input_source_active)
-                    && with_input_handler(this, |input_handler| {
-                        input_handler.query_prefers_ime_for_keystroke(keystroke)
+                    && with_input_handler(this, |handler| match shortcut {
+                        Some(key) => handler.query_prefers_ime_for_keystroke(key),
+                        None => handler.query_prefers_ime_for_printable_keys(),
                     })
                     .unwrap_or(false)
             }) {
@@ -4572,16 +4576,19 @@ mod tests {
     #[test]
     fn ime_key_routing_queries_option_keys_only_outside_composition() {
         for (key, character, is_composing, preference, ime_first) in [
+            ("alt-z", Some("Ω"), false, Some(false), false),
             ("alt-shift-l", Some("Ò"), false, Some(false), false),
             ("alt-shift-l", Some("Ò"), false, Some(true), true),
             ("alt-shift-l", Some("Ò"), true, None, true),
             ("l", Some("l"), false, Some(true), true),
+            ("l", Some("l"), false, Some(false), false),
             ("left", None, false, None, true),
             ("cmd-l", None, false, None, false),
         ] {
             let mut keystroke = Keystroke::parse(key).expect("valid key");
             keystroke.key_char = character.map(str::to_owned);
-            let result = should_send_key_to_ime_first(&keystroke, is_composing, |_| {
+            let result = should_send_key_to_ime_first(&keystroke, is_composing, |shortcut| {
+                assert_eq!(shortcut, key.starts_with("alt-").then_some(&keystroke));
                 preference.expect("no lookup expected for this key")
             });
             assert_eq!(

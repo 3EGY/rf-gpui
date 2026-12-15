@@ -2147,7 +2147,7 @@ mod tests {
     }
 
     #[crate::test]
-    fn test_ime_option_shortcuts(cx: &mut TestAppContext) {
+    fn test_ime_shortcut_candidates(cx: &mut TestAppContext) {
         let (test, cx) = cx.add_window_view(|_, cx| PendingTextInputTestView::new(cx));
         test.update_in(cx, |test, window, cx| {
             window.focus(&test.focus_handle, cx);
@@ -2188,8 +2188,9 @@ mod tests {
             }
         }
         test.update(cx, |test, _| {
-            assert_eq!(test.action_count.get(), 2);
-            assert_eq!(test.text.borrow().as_str(), "øåj");
+            // The platform selected all five candidates, including the unmodified `j`.
+            assert_eq!(test.action_count.get(), 3);
+            assert_eq!(test.text.borrow().as_str(), "øå");
         });
     }
 

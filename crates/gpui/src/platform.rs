@@ -2548,8 +2548,9 @@ impl PlatformInputHandler {
         self.prefers_ime(None)
     }
 
-    /// Like [`Self::query_prefers_ime_for_printable_keys`], but gives complete Option
-    /// shortcuts priority over the character the IME would commit outside composition.
+    /// Like [`Self::query_prefers_ime_for_printable_keys`], but gives a complete
+    /// binding priority over the IME. The platform decides which printable keys
+    /// qualify as shortcut candidates outside composition.
     pub fn query_prefers_ime_for_keystroke(&mut self, keystroke: &Keystroke) -> bool {
         self.prefers_ime(Some(keystroke))
     }
@@ -2562,7 +2563,7 @@ impl PlatformInputHandler {
                 {
                     return false;
                 }
-                let Some(key) = keystroke.filter(|key| key.modifiers.alt) else {
+                let Some(key) = keystroke else {
                     return true;
                 };
                 // Focus may have moved before the next paint installed a new handler.
