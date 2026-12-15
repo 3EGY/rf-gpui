@@ -1340,13 +1340,6 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
-    /// Registers a callback asked whether a key press alone is bound to an action in the
-    /// window's current key context, without dispatching anything.
-    ///
-    /// Platforms use this to let an exact keybinding take precedence over the text a
-    /// keystroke would produce. On macOS `option-shift-l` produces `Ò`, and an active CJK
-    /// input source commits that character before keybindings are ever matched.
-    fn on_keybinding_query(&self, _callback: Box<dyn FnMut(&Keystroke) -> bool>) {}
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     /// Registers the callback invoked when [`Self::visibility`] changes. Only
     /// transitions are reported; the callback runs on the main thread outside
@@ -2552,11 +2545,36 @@ impl PlatformInputHandler {
     /// returns `false` regardless of the handler's preference, because the next printable key may
     /// complete a binding whose prefix already bypassed the IME.
     pub fn query_prefers_ime_for_printable_keys(&mut self) -> bool {
+        self.prefers_ime(None)
+    }
+
+    /// Like [`Self::query_prefers_ime_for_printable_keys`], but gives complete Option
+    /// shortcuts priority over the character the IME would commit outside composition.
+    pub fn query_prefers_ime_for_keystroke(&mut self, keystroke: &Keystroke) -> bool {
+        self.prefers_ime(Some(keystroke))
+    }
+
+    fn prefers_ime(&mut self, keystroke: Option<&Keystroke>) -> bool {
         self.cx
             .update(|window, cx| {
-                // The next printable key may complete a chord whose prefix bypassed the IME.
-                !window.has_pending_keystrokes()
-                    && self.handler.prefers_ime_for_printable_keys(window, cx)
+                if window.has_pending_keystrokes()
+                    || !self.handler.prefers_ime_for_printable_keys(window, cx)
+                {
+                    return false;
+                }
+                let Some(key) = keystroke.filter(|key| key.modifiers.alt) else {
+                    return true;
+                };
+                // Focus may have moved before the next paint installed a new handler.
+                // Let normal key dispatch refresh the window once this handler is back.
+                if self.focus_id.is_some_and(|id| !id.is_focused(window)) {
+                    return false;
+                }
+                let (bindings, _) = cx
+                    .keymap
+                    .borrow()
+                    .bindings_for_input(&[key], &window.context_stack());
+                bindings.is_empty()
             })
             .unwrap_or(false)
     }

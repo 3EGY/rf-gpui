@@ -674,7 +674,6 @@ struct MacWindowState {
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
-    keybinding_query: Option<Box<dyn FnMut(&Keystroke) -> bool>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
     // `None` until a callback is registered, so notifications during
@@ -1207,7 +1206,6 @@ impl MacWindow {
                     renderer,
                     request_frame_callback: None,
                     event_callback: None,
-                    keybinding_query: None,
                     activate_callback: None,
                     visibility_callback: None,
                     last_visibility: None,
@@ -2256,10 +2254,6 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().event_callback = Some(callback);
     }
 
-    fn on_keybinding_query(&self, callback: Box<dyn FnMut(&Keystroke) -> bool>) {
-        self.0.as_ref().lock().keybinding_query = Some(callback);
-    }
-
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.as_ref().lock().activate_callback = Some(callback);
     }
@@ -3083,8 +3077,7 @@ fn is_ime_input_source_active(_: MainThreadMarker) -> bool {
 fn should_send_key_to_ime_first(
     keystroke: &Keystroke,
     is_composing: bool,
-    ime_prefers_printable_keys: impl FnOnce() -> bool,
-    has_exact_binding: impl FnOnce() -> bool,
+    prefers_ime: impl FnOnce(&Keystroke) -> bool,
 ) -> bool {
     if is_composing {
         return true;
@@ -3100,11 +3093,7 @@ fn should_send_key_to_ime_first(
         // A candidate menu can use arrows or Esc even without marked text.
         None => true,
         Some(text) => {
-            // Plain letters must reach the IME so bindings like `j j` don't
-            // interrupt composition. An exact Option binding can go first.
-            text.chars().all(|character| !character.is_control())
-                && ime_prefers_printable_keys()
-                && !(modifiers.alt && has_exact_binding())
+            text.chars().all(|character| !character.is_control()) && prefers_ime(keystroke)
         }
     }
 }
@@ -3154,27 +3143,13 @@ extern "C" fn handle_key_event(
                     .flatten()
                     .is_some();
 
-            if should_send_key_to_ime_first(
-                &key_down_event.keystroke,
-                is_composing,
-                || {
-                    main_thread_marker().is_some_and(is_ime_input_source_active)
-                        && with_input_handler(this, |input_handler| {
-                            input_handler.query_prefers_ime_for_printable_keys()
-                        })
-                        .unwrap_or(false)
-                },
-                || {
-                    // The query can redraw and re-enter the platform window.
-                    let Some(mut query) = window_state.as_ref().lock().keybinding_query.take()
-                    else {
-                        return false;
-                    };
-                    let bound = query(&key_down_event.keystroke);
-                    window_state.as_ref().lock().keybinding_query = Some(query);
-                    bound
-                },
-            ) {
+            if should_send_key_to_ime_first(&key_down_event.keystroke, is_composing, |keystroke| {
+                main_thread_marker().is_some_and(is_ime_input_source_active)
+                    && with_input_handler(this, |input_handler| {
+                        input_handler.query_prefers_ime_for_keystroke(keystroke)
+                    })
+                    .unwrap_or(false)
+            }) {
                 // If the IME calls doCommandBySelector:, that callback does the key dispatch.
                 {
                     let mut lock = window_state.as_ref().lock();
@@ -4595,26 +4570,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ime_key_routing_prefers_exact_option_bindings_only_outside_composition() {
-        for (key, character, is_composing, matching_binding, ime_first) in [
-            ("alt-shift-l", Some("Ò"), false, Some(true), false),
-            ("alt-shift-l", Some("Ò"), false, Some(false), true),
+    fn ime_key_routing_queries_option_keys_only_outside_composition() {
+        for (key, character, is_composing, preference, ime_first) in [
+            ("alt-shift-l", Some("Ò"), false, Some(false), false),
+            ("alt-shift-l", Some("Ò"), false, Some(true), true),
             ("alt-shift-l", Some("Ò"), true, None, true),
-            ("l", Some("l"), false, None, true),
+            ("l", Some("l"), false, Some(true), true),
             ("left", None, false, None, true),
             ("cmd-l", None, false, None, false),
         ] {
             let mut keystroke = Keystroke::parse(key).expect("valid key");
             keystroke.key_char = character.map(str::to_owned);
+            let result = should_send_key_to_ime_first(&keystroke, is_composing, |_| {
+                preference.expect("no lookup expected for this key")
+            });
             assert_eq!(
-                should_send_key_to_ime_first(
-                    &keystroke,
-                    is_composing,
-                    || true,
-                    || matching_binding.expect("no lookup expected for this key"),
-                ),
-                ime_first,
-                "{key} with composition={is_composing} and binding={matching_binding:?}"
+                result, ime_first,
+                "{key} with composition={is_composing} and preference={preference:?}"
             );
         }
     }
