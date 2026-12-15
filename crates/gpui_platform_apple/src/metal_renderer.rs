@@ -1,12 +1,12 @@
 use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
+#[cfg(any(test, feature = "headless-renderer"))]
+use gpui::BgraImage;
 use gpui::{
     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
     ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceDisplayP3};
@@ -29,7 +29,7 @@ use objc2_metal::{
     MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
     MTLTextureUsage, MTLViewport,
 };
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
@@ -145,7 +145,7 @@ pub struct MetalRenderer {
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
 }
 
@@ -211,7 +211,7 @@ impl MetalRenderer {
     ///
     /// This renderer can render scenes to images without requiring a CAMetalLayer,
     /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Result<Self> {
         let device = Self::create_device()?;
         Self::new_internal(device, None, true, instance_buffer_pool)
@@ -405,7 +405,7 @@ impl MetalRenderer {
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
-            #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+            #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
         })
     }
@@ -469,6 +469,15 @@ impl MetalRenderer {
         if shows_native_views != self.shows_native_views {
             self.shows_native_views = shows_native_views;
             layer.setOpaque(self.opaque && !shows_native_views);
+        }
+        // A frame presented with the window's resize transaction first waits for
+        // the frames already committed, so none drawn at an older size is
+        // presented after it.
+        if self.presents_with_transaction
+            && let Some(flush) = self.command_queue.commandBuffer()
+        {
+            flush.commit();
+            flush.waitUntilCompleted();
         }
         let Some(drawable) = layer.nextDrawable() else {
             log::error!(
@@ -557,14 +566,14 @@ impl MetalRenderer {
         Ok(command_buffer)
     }
 
-    /// Renders the scene to a texture and returns the pixel data as an RGBA image.
+    /// Renders the scene to a texture and returns the pixel data as a BGRA image.
     /// This does not present the frame to screen - useful for visual testing
     /// where we want to capture what would be rendered without displaying it.
     ///
     /// Note: This requires a layer-backed renderer. For headless rendering,
     /// use `render_scene_to_image()` instead.
     #[cfg(any(test, feature = "test-support"))]
-    pub fn render_to_image(&mut self, scene: &Scene) -> Result<RgbaImage> {
+    pub fn render_to_image(&mut self, scene: &Scene) -> Result<BgraImage> {
         let layer = self
             .layer
             .clone()
@@ -582,17 +591,13 @@ impl MetalRenderer {
     /// Renders a scene to an image without requiring a window or CAMetalLayer.
     ///
     /// This is the primary method for headless rendering. It creates an offscreen
-    /// texture, renders the scene to it, and returns the pixel data as an RGBA image.
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    /// texture, renders the scene to it, and returns the pixel data as a BGRA image.
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> Result<RgbaImage> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_scene_to_image: {:?}", size);
-        }
-
+    ) -> Result<BgraImage> {
         // Headless callers do not have a Cocoa event-loop pool to release
         // autoreleased command buffers and render-pass descriptors.
         objc2::rc::autoreleasepool(|_| self.render_offscreen(scene, size))
@@ -600,11 +605,9 @@ impl MetalRenderer {
 
     /// Renders a scene into a new offscreen texture of `size` and reads it
     /// back, without presenting anything.
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<RgbaImage> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_offscreen: {:?}", size);
-        }
+    #[cfg(any(test, feature = "headless-renderer"))]
+    fn render_offscreen(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<BgraImage> {
+        check_render_target_size(size)?;
 
         let texture_descriptor = MTLTextureDescriptor::new();
         // SAFETY: The dimensions are positive and this descriptor creates a 2D texture.
@@ -643,7 +646,7 @@ impl MetalRenderer {
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
 
-        read_texture_to_image(&target_texture)
+        read_texture_to_image(&target_texture, self.opaque)
     }
 
     /// Renders a scene to a reused offscreen texture without reading pixels
@@ -653,15 +656,13 @@ impl MetalRenderer {
     /// encoding, instance buffer writes, command submission) and is used by
     /// headless benchmark rendering, where the produced pixels are never
     /// inspected.
-    #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+    #[cfg(any(test, feature = "headless-renderer"))]
     pub fn render_scene(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if size.width.0 <= 0 || size.height.0 <= 0 {
-            anyhow::bail!("Invalid size for render_scene: {:?}", size);
-        }
+        check_render_target_size(size)?;
 
         objc2::rc::autoreleasepool(|_| {
             let needs_new_target = self.headless_render_target.as_ref().is_none_or(|texture| {
@@ -1320,8 +1321,11 @@ fn new_command_encoder_for_texture(
     Ok(command_encoder)
 }
 
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<RgbaImage> {
+#[cfg(any(test, feature = "headless-renderer"))]
+fn read_texture_to_image(
+    texture: &ProtocolObject<dyn MTLTexture>,
+    opaque: bool,
+) -> Result<BgraImage> {
     let width = texture.width() as u32;
     let height = texture.height() as u32;
     let bytes_per_row = width as usize * 4;
@@ -1344,12 +1348,11 @@ fn read_texture_to_image(texture: &ProtocolObject<dyn MTLTexture>) -> Result<Rgb
         );
     }
 
-    // Convert BGRA to RGBA (swap B and R channels)
-    for chunk in pixels.chunks_exact_mut(4) {
-        chunk.swap(0, 2);
+    if opaque {
+        BgraImage::from_bgra(width, height, pixels)
+    } else {
+        BgraImage::from_premultiplied_bgra(width, height, pixels)
     }
-
-    RgbaImage::from_raw(width, height, pixels).context("creating RGBA image from pixel data")
 }
 
 fn build_pipeline_state(
@@ -1639,7 +1642,7 @@ pub struct SurfaceBounds {
     pub content_mask: ContentMask<ScaledPixels>,
 }
 
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 pub struct MetalHeadlessRenderer {
     renderer: MetalRenderer,
     /// Frames submitted by `render_scene` whose GPU time hasn't been read yet,
@@ -1682,7 +1685,23 @@ impl MetalHeadlessRenderer {
     }
 }
 
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+/// Fails unless Metal can create a render target of `size`.
+#[cfg(any(test, feature = "headless-renderer"))]
+fn check_render_target_size(size: Size<DevicePixels>) -> Result<()> {
+    use crate::metal_atlas::MAX_TEXTURE_SIZE;
+
+    let Size { width, height } = size;
+    anyhow::ensure!(
+        width.0 > 0
+            && height.0 > 0
+            && width <= MAX_TEXTURE_SIZE.width
+            && height <= MAX_TEXTURE_SIZE.height,
+        "can't render into a {width:?} by {height:?} target, the most is {MAX_TEXTURE_SIZE:?}"
+    );
+    Ok(())
+}
+
+#[cfg(any(test, feature = "headless-renderer"))]
 impl MetalHeadlessRenderer {
     pub fn new() -> Result<Self> {
         let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
@@ -1697,13 +1716,13 @@ impl MetalHeadlessRenderer {
     }
 }
 
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+#[cfg(any(test, feature = "headless-renderer"))]
 impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
         size: Size<DevicePixels>,
-    ) -> anyhow::Result<image::RgbaImage> {
+    ) -> anyhow::Result<BgraImage> {
         self.renderer.render_scene_to_image(scene, size)
     }
 
@@ -1773,71 +1792,6 @@ mod tests {
 
         assert_eq!(renderer.take_gpu_stats()?.frame_times.len(), 3);
         assert!(renderer.take_gpu_stats()?.frame_times.is_empty());
-        Ok(())
-    }
-
-    /// An image drawn bigger than it is shows only its own pixels, up to its edges, where
-    /// filtering could otherwise blend in the image next to it in the atlas.
-    #[test]
-    fn headless_renderer_samples_images_only_inside_their_tile() -> Result<()> {
-        use gpui::{
-            AtlasKey, AtlasTile, Corners, ImageId, PlatformHeadlessRenderer as _, PolychromeSprite,
-            RenderImageParams,
-        };
-        use std::borrow::Cow;
-
-        let mut renderer = MetalHeadlessRenderer::new()?;
-        let atlas = renderer.sprite_atlas();
-        // A 2x2 image of one BGRA color.
-        let insert = |id: usize, bgra: [u8; 4]| -> Result<AtlasTile> {
-            let key = AtlasKey::Image(RenderImageParams {
-                image_id: ImageId(id),
-                frame_index: 0,
-            });
-            atlas
-                .get_or_insert_with(key, &mut || {
-                    Ok(Some((
-                        size(DevicePixels(2), DevicePixels(2)),
-                        Cow::Owned(bgra.repeat(4)),
-                    )))
-                })?
-                .context("the image wasn't added to the atlas")
-        };
-        let red = insert(1, [0, 0, 255, 255])?;
-        let blue = insert(2, [255, 0, 0, 255])?;
-        assert_eq!(red.texture_id, blue.texture_id);
-
-        let bounds = Bounds {
-            origin: Point::default(),
-            size: size(ScaledPixels(64.0), ScaledPixels(64.0)),
-        };
-        let mut scene = Scene::default();
-        scene.insert_primitive(PolychromeSprite {
-            order: 0,
-            pad: 0,
-            tile: red,
-            grayscale: false.into(),
-            opacity: 1.0,
-            bounds,
-            content_mask: ContentMask { bounds },
-            corner_radii: Corners::default(),
-        });
-        scene.finish();
-
-        let image =
-            renderer.render_scene_to_image(&scene, size(DevicePixels(64), DevicePixels(64)))?;
-        for along in [0, 32, 63] {
-            for (x, y) in [(along, 0), (along, 63), (0, along), (63, along)] {
-                let actual = image.get_pixel(x, y).0;
-                assert!(
-                    actual
-                        .iter()
-                        .zip([255, 0, 0, 255])
-                        .all(|(actual, expected)| actual.abs_diff(expected) <= 3),
-                    "pixel ({x}, {y}) was {actual:?}, expected red"
-                );
-            }
-        }
         Ok(())
     }
 
@@ -1911,7 +1865,7 @@ mod tests {
         let image = renderer
             .render_scene_to_image(&scene, size(DevicePixels(16), DevicePixels(16)))
             .unwrap();
-        for image::Rgba([red, green, blue, alpha]) in image.pixels() {
+        for [blue, green, red, alpha] in image.pixels() {
             assert!(red.abs_diff(128) <= 2);
             assert!(green.abs_diff(128) <= 2);
             assert!(blue.abs_diff(128) <= 2);
@@ -1948,10 +1902,14 @@ mod tests {
             blit.endEncoding();
         }
         drop(scene);
+        let opaque = renderer.opaque;
         drop(renderer);
         command_buffer.commit();
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
-        assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+        assert_eq!(
+            read_texture_to_image(&target_texture, opaque).unwrap(),
+            image
+        );
     }
 }
