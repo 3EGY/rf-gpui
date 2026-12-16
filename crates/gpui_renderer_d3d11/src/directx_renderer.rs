@@ -125,6 +125,9 @@ pub struct D3D11Renderer {
     /// WARP, see `switch_devices`): its visual keeps the old swap chain as its content until the
     /// first frame of the new devices is complete, then takes the new one.
     commit_pending: bool,
+    /// What the window's visual still shows during a move: the old swap chain, with the devices
+    /// and the rest it needs, kept until the visual has the new one.
+    retired: Option<(DirectXRendererDevices, DirectXResources)>,
 
     /// While WARP draws the first frames and the card's devices are still being made (the fast
     /// start), frames after the first are not drawn, see [`FrameHold`].
@@ -307,6 +310,7 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
             commit_pending: false,
+            retired: None,
             hold: None,
             frames_drawn: 0,
             drawn_size: (0, 0),
@@ -494,6 +498,9 @@ impl D3D11Renderer {
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
         self.skip_draws = true;
+        // (a move that was waiting for its first frame is over: everything is new)
+        self.retired = None;
+        self.commit_pending = false;
         Ok(())
     }
 
@@ -542,10 +549,14 @@ impl D3D11Renderer {
                 old.device_context.Flush();
             }
         }
-        // The old swap chain is not dropped here: the visual holds it and DWM goes on showing its
-        // last frame until the visual is given the new one.
-        self.devices = Some(devices);
-        self.resources = Some(resources);
+        // The old swap chain is not let go here: the visual shows its last frame until it is given
+        // the new one, and the old devices and resources stay alive until then (a move that
+        // follows another one finds nothing left to keep and drops what was kept).
+        let old_devices = self.devices.replace(devices);
+        let old_resources = self.resources.replace(resources);
+        if let (Some(devices), Some(resources)) = (old_devices, old_resources) {
+            self.retired = Some((devices, resources));
+        }
         self.globals = globals;
         self.pipelines = pipelines;
         self.skip_draws = false;
@@ -597,9 +608,10 @@ impl D3D11Renderer {
             .and_then(|resources| resources.swap_chain.as_ref())
             .context("the swap chain is missing")?;
         self.direct_composition
-            .as_ref()
+            .as_mut()
             .context("the window has no DirectComposition visual")?
-            .set_swap_chain(swap_chain)?;
+            .replace_swap_chain(swap_chain)?;
+        self.retired = None;
         self.commit_pending = false;
         crate::start_trace::mark("move: the new swap chain is shown");
         crate::hybrid::note_commit();
@@ -1354,6 +1366,32 @@ impl DirectComposition {
             comp_target,
             comp_visual,
         })
+    }
+
+    /// Shows `swap_chain` in place of the one the window shows now, without a frame in between.
+    /// A visual that is given a swap chain shows nothing until the compositor has taken the
+    /// swap chain's surface over (about a frame, and longer when it comes from another graphics
+    /// adapter, as with a move between the card and WARP), and giving the old visual the new
+    /// swap chain made the window disappear for that frame. The new swap chain is put on a visual
+    /// of its own above the old one, which stays until that has been shown, and only then is it
+    /// the window's one visual.
+    fn replace_swap_chain(&mut self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+        unsafe {
+            let next = self.comp_device.CreateVisual()?;
+            next.SetContent(swap_chain)?;
+            self.comp_visual
+                .AddVisual(&next, true, None::<&IDCompositionVisual>)?;
+            self.comp_device.Commit()?;
+            self.comp_device.WaitForCommitCompletion()?;
+            // (a visual that has a parent cannot be a root: it is taken off the old one in the same
+            // commit)
+            self.comp_visual.RemoveVisual(&next)?;
+            self.comp_target.SetRoot(&next)?;
+            self.comp_device.Commit()?;
+            self.comp_device.WaitForCommitCompletion()?;
+            self.comp_visual = next;
+        }
+        Ok(())
     }
 
     fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
