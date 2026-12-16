@@ -15,6 +15,7 @@ with the upstream commit, so nobody ports it twice.
 | The link name is `rf_gpui` | gpui-kit 1.0 names `gpui-fast` as an optional dependency, which also links `gpui`; Cargo refuses two crates with one link name even when one is unused | `crates/gpui/Cargo.toml`, `build.rs`, `gpui_renderer_metal/build.rs` |
 | `compat/gpui-component`: gpui-component 1.0.0 with one line changed | it built `FontFeatures` by its old public field; upstream made the field private (`FontFeatures::new`) | `compat/gpui-component/src/time/time_field.rs` |
 | A window past 16384 px keeps a surface at the limit | Direct3D 11 makes no surface larger than 16384 px a side; a larger window failed ResizeBuffers and the rebuild failed again and ended the app (rustyfiles #2394) | `crates/gpui_renderer_d3d11/src/directx_renderer.rs` (`try_resize`) |
+| A missing DXGI debug layer is no error | without Windows' optional Graphics Tools the debug interface is missing (0x887A002D); it was logged as an error and warned about again in every debug start | `crates/gpui_renderer_d3d11/src/directx_devices.rs` (`check_debug_layer_available`) |
 
 ## Already upstream (not carried)
 
