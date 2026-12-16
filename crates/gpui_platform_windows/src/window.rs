@@ -1591,6 +1591,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 // The effect the application chose, or the one the held keys ask for, as far as
                 // the source allows it (see dnd_hint.rs).
                 crate::dnd_hint::set_allowed(*pdweffect);
+                crate::dnd_hint::note_keys(grfkeystate);
                 *pdweffect = crate::dnd_hint::choose(grfkeystate, *pdweffect);
                 *self.1.borrow_mut() = paths.clone();
                 let mut cursor_position = cursor_position;
@@ -1629,6 +1630,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let mut cursor_position = POINT { x: pt.x, y: pt.y };
         unsafe {
             crate::dnd_hint::set_allowed(*pdweffect);
+            crate::dnd_hint::note_keys(grfkeystate);
             *pdweffect = crate::dnd_hint::choose(grfkeystate, *pdweffect);
             self.0
                 .resources

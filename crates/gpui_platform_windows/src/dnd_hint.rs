@@ -4,10 +4,12 @@
 //! The effect returned from `Drop` stays `DROPEFFECT_COPY` on purpose: the application performs the
 //! copy or move itself, and returning MOVE would make some sources delete the originals.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{
+    MK_CONTROL, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+};
 
 /// MK_ALT (0x20) is not exported by the windows crate.
 const MK_ALT_BIT: u32 = 0x20;
@@ -42,6 +44,26 @@ pub(crate) fn set_allowed(ok: DROPEFFECT) {
 
 pub(crate) fn clear_allowed() {
     ALLOWED.store(COPY | MOVE | LINK, Ordering::Relaxed);
+    RIGHT.store(false, Ordering::Relaxed);
+}
+
+/// The drag over a window is made with the right mouse button. Read from the key state while the
+/// drag moves: by the drop the button is up.
+static RIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the drag being dropped was made with the right mouse button: File Explorer then asks
+/// what to do with the items (Copy here, Move here, Create shortcuts here) instead of doing it.
+/// Read while the application handles the drop.
+pub fn right_button() -> bool {
+    RIGHT.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_keys(keys: MODIFIERKEYS_FLAGS) {
+    RIGHT.store(is_right_button(keys), Ordering::Relaxed);
+}
+
+fn is_right_button(keys: MODIFIERKEYS_FLAGS) -> bool {
+    keys.0 & MK_RBUTTON.0 != 0
 }
 
 /// [`effect_for`], and one the source allows: an effect it does not allow makes Windows refuse the
@@ -157,6 +179,16 @@ mod tests {
         assert_eq!(effect_for(MODIFIERKEYS_FLAGS(MK_ALT_BIT)).0, LINK);
         set(COPY);
         assert_eq!(effect_for(MODIFIERKEYS_FLAGS(0)).0, COPY);
+    }
+
+    #[test]
+    fn the_key_state_tells_a_right_button_drag() {
+        assert!(is_right_button(MK_RBUTTON));
+        assert!(is_right_button(MODIFIERKEYS_FLAGS(
+            MK_RBUTTON.0 | MK_SHIFT.0
+        )));
+        assert!(!is_right_button(MODIFIERKEYS_FLAGS(0)));
+        assert!(!is_right_button(MK_CONTROL));
     }
 
     #[test]
