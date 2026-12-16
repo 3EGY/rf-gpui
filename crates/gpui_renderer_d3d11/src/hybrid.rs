@@ -11,8 +11,9 @@
 //! (`D3D11Renderer::switch_devices`).
 //!
 //! The load monitor (a thread that reads the GPU's 3D engines and the CPU every half second) exists
-//! only while the mode is `Auto` and the application asked for the policy with `set_auto_policy`:
-//! an idle program has no thread that wakes up for nothing.
+//! only while the mode is `Auto` and the application asked for the policy with `set_auto_policy`,
+//! and it sleeps until a frame is presented once none has been for a few seconds: an idle program
+//! has no thread that wakes up for nothing.
 
 use std::sync::{
     Arc,
@@ -332,12 +333,17 @@ impl Policy {
         }
     }
 
-    /// A switch was started: for the dwell time, and the timers start again.
-    pub(crate) fn note_switch(&mut self, now: Instant) {
-        self.last_switch = now;
+    /// The samples taken so far are not to be built on (the monitor slept): the timers start again.
+    pub(crate) fn forget_samples(&mut self) {
         self.gpu_high_since = None;
         self.gpu_low_since = None;
         self.cpu_high_since = None;
+    }
+
+    /// A switch was started: for the dwell time, and the timers start again.
+    pub(crate) fn note_switch(&mut self, now: Instant) {
+        self.last_switch = now;
+        self.forget_samples();
     }
 
     /// Looks at one sample. `gpu` and `cpu` are percentages (`None`: unknown), `slow_frames` the
@@ -411,13 +417,66 @@ impl Policy {
 
 const TICK: Duration = Duration::from_millis(500);
 
+/// With no frame presented for this long the interface is idle: nothing is drawn, so there is
+/// nothing to move and nothing to measure, and the monitor sleeps until the next frame.
+const IDLE_AFTER: Duration = Duration::from_secs(3);
+
+/// When the last frame was presented (`now_ms`), while the monitor runs.
+static LAST_FRAME_MS: AtomicU64 = AtomicU64::new(0);
+/// The monitor is asleep until the next frame.
+static MONITOR_ASLEEP: AtomicBool = AtomicBool::new(false);
+static WAKE_MONITOR: Mutex<bool> = Mutex::new(false);
+static WAKE_MONITOR_CV: parking_lot::Condvar = parking_lot::Condvar::new();
+
+fn interface_idle(now_ms: u64, last_frame_ms: u64) -> bool {
+    now_ms.saturating_sub(last_frame_ms) > IDLE_AFTER.as_millis() as u64
+}
+
+/// Called by a renderer when a frame was presented, while the monitor runs: wakes the monitor if it
+/// sleeps. A few atomic operations per frame.
+pub(crate) fn note_frame_presented() {
+    LAST_FRAME_MS.store(now_ms(), Ordering::SeqCst);
+    if MONITOR_ASLEEP.load(Ordering::SeqCst) {
+        wake_monitor();
+    }
+}
+
+fn wake_monitor() {
+    *WAKE_MONITOR.lock() = true;
+    WAKE_MONITOR_CV.notify_all();
+}
+
+/// Sleeps until a frame is presented (or something asks for the monitor), when the interface is
+/// idle. Returns whether it slept.
+fn sleep_while_idle() -> bool {
+    sleep_until_woken(|| interface_idle(now_ms(), LAST_FRAME_MS.load(Ordering::SeqCst)))
+}
+
+fn sleep_until_woken(is_idle: impl Fn() -> bool) -> bool {
+    let mut woken = WAKE_MONITOR.lock();
+    MONITOR_ASLEEP.store(true, Ordering::SeqCst);
+    // (a frame that came between the look and here has not seen the flag: look again)
+    let idle = is_idle();
+    if idle && !*woken {
+        WAKE_MONITOR_CV.wait_while(&mut woken, |woken| !*woken);
+    }
+    *woken = false;
+    MONITOR_ASLEEP.store(false, Ordering::SeqCst);
+    idle
+}
+
 fn monitor_wanted() -> bool {
     mode() == RendererMode::Auto && AUTO_POLICY.load(Ordering::Relaxed)
 }
 
 /// Starts the load monitor when the mode is `Auto` and the application asked for the policy.
 fn ensure_monitor() {
-    if !monitor_wanted() || MONITOR_RUNNING.swap(true, Ordering::AcqRel) {
+    if !monitor_wanted() {
+        return;
+    }
+    if MONITOR_RUNNING.swap(true, Ordering::AcqRel) {
+        // (running, perhaps asleep: it looks at what is wanted when it wakes)
+        wake_monitor();
         return;
     }
     let started = std::thread::Builder::new()
@@ -438,6 +497,12 @@ fn monitor_main() {
     let mut policy = Policy::new(PolicyConfig::default(), Instant::now());
     loop {
         std::thread::sleep(TICK);
+        if interface_idle(now_ms(), LAST_FRAME_MS.load(Ordering::SeqCst)) && monitor_wanted() {
+            sleep_while_idle();
+            // What was seen before the sleep says nothing about now.
+            policy.forget_samples();
+            continue;
+        }
         if !monitor_wanted() {
             // (a request that comes just now starts a new thread: the flag is let go first, then
             // the wish is looked at again)
@@ -774,6 +839,78 @@ mod tests {
         assert_eq!(
             p.evaluate(t(base, 10.9), RendererBackend::Cpu, Some(0.0), Some(0.0), 0),
             None
+        );
+    }
+
+    #[test]
+    fn the_interface_is_idle_after_a_few_seconds_without_a_frame() {
+        assert!(!interface_idle(10_000, 9_000));
+        assert!(!interface_idle(10_000, 7_000));
+        assert!(interface_idle(10_001, 7_000));
+        // (a clock that reads earlier than the last frame is not idle)
+        assert!(!interface_idle(5, 10));
+    }
+
+    #[test]
+    fn the_monitor_sleeps_until_a_frame_is_presented() {
+        let _state = TEST_STATE.lock();
+        let began = Instant::now();
+        let waker = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(80));
+            note_frame_presented();
+        });
+        assert!(sleep_until_woken(|| true));
+        let slept = began.elapsed();
+        waker.join().unwrap();
+        assert!(
+            slept >= Duration::from_millis(60),
+            "woke too early: {slept:?}"
+        );
+        assert!(slept < Duration::from_secs(5), "woke too late: {slept:?}");
+        assert!(!MONITOR_ASLEEP.load(Ordering::SeqCst));
+        // A frame that is already there: no sleep at all.
+        let began = Instant::now();
+        assert!(!sleep_until_woken(|| false));
+        assert!(began.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn samples_from_before_a_sleep_are_not_built_on() {
+        let base = Instant::now();
+        let mut p = Policy::new(PolicyConfig::default(), base);
+        // The card is free from 6 s on...
+        assert_eq!(
+            p.evaluate(
+                t(base, 6.0),
+                RendererBackend::Cpu,
+                Some(10.0),
+                Some(10.0),
+                0
+            ),
+            None
+        );
+        // ...the monitor sleeps, and wakes a minute later: the card was free for 3 s on the
+        // first sample only if the old sample is counted.
+        p.forget_samples();
+        assert_eq!(
+            p.evaluate(
+                t(base, 66.0),
+                RendererBackend::Cpu,
+                Some(10.0),
+                Some(10.0),
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            p.evaluate(
+                t(base, 69.1),
+                RendererBackend::Cpu,
+                Some(10.0),
+                Some(10.0),
+                0
+            ),
+            Some(RendererBackend::Gpu)
         );
     }
 

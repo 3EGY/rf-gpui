@@ -655,6 +655,9 @@ impl D3D11Renderer {
         crate::start_trace::mark_once("first frame present returns");
         self.frames_drawn += 1;
         self.drawn_size = size;
+        if started.is_some() {
+            crate::hybrid::note_frame_presented();
+        }
         if self.commit_pending {
             self.commit_new_swap_chain()?;
         } else if let Some(started) = started {
