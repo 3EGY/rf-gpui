@@ -265,6 +265,7 @@ impl WindowsWindowState {
         min_size: Option<Size<Pixels>>,
         appearance: WindowAppearance,
         border_offset: WindowBorderOffset,
+        demand: Arc<crate::demand::Demand>,
     ) -> Result<Self> {
         let scale_factor = {
             let monitor_dpi = unsafe { GetDpiForWindow(hwnd) } as f32;
@@ -281,7 +282,7 @@ impl WindowsWindowState {
         let click_state = ClickState::new();
         let caption_button_press = CaptionButtonPress::default();
 
-        let direct_manipulation = DirectManipulationHandler::new(hwnd, scale_factor)
+        let direct_manipulation = DirectManipulationHandler::new(hwnd, scale_factor, demand)
             .context("initializing Direct Manipulation")?;
 
         Ok(Self {
@@ -571,6 +572,7 @@ impl WindowsWindowInner {
             context.min_size,
             context.appearance,
             context.border_offset.clone(),
+            context.resources.registry.demand().clone(),
         )?;
 
         Ok(Rc::new(Self {

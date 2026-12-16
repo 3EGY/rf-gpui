@@ -1993,6 +1993,7 @@ impl WindowsWindowInner {
     fn platform_wants_frames(&self) -> bool {
         self.state.smooth_scroll.borrow().is_some()
             || self.state.touch_fling.borrow().is_some()
+            || self.state.direct_manipulation.wants_frames()
             || self.state.force_render_pending.get()
     }
 

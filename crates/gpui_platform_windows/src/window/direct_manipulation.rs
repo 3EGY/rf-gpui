@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::*;
@@ -11,6 +13,7 @@ use windows::Win32::{
     UI::{Input::Pointer::*, WindowsAndMessaging::*},
 };
 
+use crate::demand::Demand;
 use crate::keyboard::current_modifiers;
 use crate::util::{HiLoWord, logical_point};
 
@@ -27,10 +30,16 @@ pub(super) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// Frames are demand-driven (see `demand`), but DirectManipulation reports a touchpad gesture
+    /// only when `Update` runs, and that happens in `draw_window`. While a gesture runs (or right
+    /// after a touch) frames must keep coming, or two-finger scrolling never arrives.
+    active: Rc<Cell<bool>>,
+    touched_until: Cell<Option<Instant>>,
+    demand: Arc<Demand>,
 }
 
 impl DirectManipulationHandler {
-    pub(super) fn new(window: HWND, scale_factor: f32) -> Result<Self> {
+    pub(super) fn new(window: HWND, scale_factor: f32, demand: Arc<Demand>) -> Result<Self> {
         unsafe {
             let manager: IDirectManipulationManager =
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)?;
@@ -66,12 +75,15 @@ impl DirectManipulationHandler {
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let pending_events = Rc::new(RefCell::new(Vec::new()));
+            let active = Rc::new(Cell::new(false));
 
             let event_handler: IDirectManipulationViewportEventHandler =
                 DirectManipulationEventHandler::new(
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    Rc::clone(&active),
+                    demand.clone(),
                 )
                 .into();
 
@@ -87,6 +99,9 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                active,
+                touched_until: Cell::new(None),
+                demand,
             })
         }
     }
@@ -102,6 +117,9 @@ impl DirectManipulationHandler {
             if GetPointerType(pointer_id, &mut pointer_type).is_ok() && pointer_type == PT_TOUCHPAD
             {
                 self.viewport.SetContact(pointer_id).log_err();
+                self.touched_until
+                    .set(Some(Instant::now() + Duration::from_millis(300)));
+                self.demand.request();
             }
         }
     }
@@ -110,6 +128,15 @@ impl DirectManipulationHandler {
         unsafe {
             self.update_manager.Update(None).log_err();
         }
+    }
+
+    /// True while a gesture runs (or shortly after a touch): the caller keeps asking for frames.
+    pub(super) fn wants_frames(&self) -> bool {
+        self.active.get()
+            || self
+                .touched_until
+                .get()
+                .is_some_and(|until| Instant::now() < until)
     }
 
     pub(super) fn drain_events(&self) -> Vec<PlatformInput> {
@@ -149,6 +176,8 @@ struct DirectManipulationEventHandler {
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    active: Rc<Cell<bool>>,
+    demand: Arc<Demand>,
 }
 
 impl DirectManipulationEventHandler {
@@ -156,6 +185,8 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        active: Rc<Cell<bool>>,
+        demand: Arc<Demand>,
     ) -> Self {
         Self {
             window,
@@ -166,6 +197,8 @@ impl DirectManipulationEventHandler {
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
             pending_events,
+            active,
+            demand,
         }
     }
 
@@ -219,6 +252,12 @@ impl IDirectManipulationViewportEventHandler_Impl for DirectManipulationEventHan
     ) -> windows_core::Result<()> {
         if current == previous {
             return Ok(());
+        }
+        let running =
+            current == DIRECTMANIPULATION_RUNNING || current == DIRECTMANIPULATION_INERTIA;
+        self.active.set(running);
+        if running {
+            self.demand.request();
         }
 
         // A new gesture interrupted inertia, so end the old sequence.
