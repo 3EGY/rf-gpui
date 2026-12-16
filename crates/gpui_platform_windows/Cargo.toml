@@ -42,6 +42,8 @@ parking_lot.workspace = true
 rand.workspace = true
 raw-window-handle.workspace = true
 gpui_scheduler.workspace = true
+# light automatic hinting of fonts without hints (src/autohint.rs)
+skrifa = "0.50"
 smallvec.workspace = true
 unicode-bidi.workspace = true
 uuid = { workspace = true, features = ["v5"] }
@@ -72,6 +74,7 @@ windows = { workspace = true, features = [
 windows-core.workspace = true
 windows-numerics = "0.3"
 windows-registry.workspace = true
+zeno = "0.3.3"
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 # The native window tests link TaskDialogIndirect, which requires Common Controls v6.

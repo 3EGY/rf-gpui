@@ -488,8 +488,13 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        let frame_start = crate::frame_log::enabled().then(std::time::Instant::now);
         self.render(scene, clear_color(background_appearance))?;
-        self.present()
+        self.present()?;
+        if let Some(start) = frame_start {
+            crate::frame_log::record(start, start.elapsed());
+        }
+        Ok(())
     }
 
     /// Clear the render target to `clear_color` and encode every
@@ -706,8 +711,13 @@ impl D3D11Renderer {
     }
 
     pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
-        let width = new_size.width.0.max(1) as u32;
-        let height = new_size.height.0.max(1) as u32;
+        // Direct3D 11 makes no surface longer than 16384 px on a side: a window stretched past that
+        // (two tall monitors, a window dragged larger) failed ResizeBuffers, and the rebuild with
+        // the same size failed again and ended the app (rustyfiles #2394). Past the limit the
+        // surface stays at the limit and the rest of the window is not drawn.
+        const MAX_SIDE: i32 = 16384;
+        let width = new_size.width.0.clamp(1, MAX_SIDE) as u32;
+        let height = new_size.height.0.clamp(1, MAX_SIDE) as u32;
         if self.width == width && self.height == height {
             return Ok(());
         }
