@@ -22,6 +22,17 @@ use windows::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 
 use crate::{WindowsPlatform, demand::probe::PAINTS};
 
+/// Puts the mode back to `Auto` when the test ends, also when it fails half way: the mode is
+/// shared by every test of this process, and a test left on `Cpu` would make the next one start on
+/// WARP (the fast start needs `Auto`).
+struct AutoModeAtTheEnd;
+
+impl Drop for AutoModeAtTheEnd {
+    fn drop(&mut self) {
+        hybrid::set_mode(RendererMode::Auto);
+    }
+}
+
 /// A colour that changes at every frame, so that every frame has something to draw.
 struct Content(u32);
 
@@ -57,6 +68,9 @@ async fn until(
 #[test]
 fn a_window_moves_between_the_card_and_the_cpu_and_keeps_drawing() -> anyhow::Result<()> {
     let _desktop = WindowsPlatform::lock_desktop_for_test();
+    let _mode = AutoModeAtTheEnd;
+    // (the moves of every test of this process are counted: this test's are the ones after here)
+    let switches_before = hybrid::switch_count();
     let platform = Rc::new(WindowsPlatform::new(false)?);
     let report = Rc::new(RefCell::new(None));
 
@@ -119,7 +133,7 @@ fn a_window_moves_between_the_card_and_the_cpu_and_keeps_drawing() -> anyhow::Re
                         })?;
                         expected_moves += 1;
                         ensure!(hybrid::current_backend_label() == label);
-                        ensure!(hybrid::switch_count() == expected_moves);
+                        ensure!(hybrid::switch_count() == switches_before + expected_moves);
                         // Frames go on after the move.
                         until(cx, Duration::from_secs(3), || {
                             PAINTS.load(Ordering::Relaxed) > paints_before + 10
@@ -149,6 +163,9 @@ fn a_window_moves_between_the_card_and_the_cpu_and_keeps_drawing() -> anyhow::Re
 #[test]
 fn the_fast_start_draws_on_warp_first_and_moves_to_the_card() -> anyhow::Result<()> {
     let _desktop = WindowsPlatform::lock_desktop_for_test();
+    let _mode = AutoModeAtTheEnd;
+    // (the fast start is only made in `Auto`: whatever an earlier test left, it starts from there)
+    hybrid::set_mode(RendererMode::Auto);
     // SAFETY: The desktop lock keeps the other tests that start a graphics session from reading the
     // variable meanwhile; the first devices are started when the platform is created.
     unsafe { std::env::set_var("GPUI_FAST_START", "1") };
