@@ -2790,6 +2790,90 @@ mod tests {
         )?
     }
 
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_window_restored_from_minimized_at_another_size_resizes_its_swap_chain()
+    -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+        use windows::Win32::{
+            Foundation::{LPARAM, RECT, WPARAM},
+            UI::WindowsAndMessaging::{
+                GetClientRect, IsIconic, SIZE_MAXHIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+                SendMessageW, ShowWindow, WM_SIZE,
+            },
+        };
+
+        // A real renderer: the window tests' own platform draws nothing and has no swap chain.
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let swap_chain_size = || match &*inner.state.renderer.borrow() {
+                    crate::graphics::GraphicsRenderer::D3D11(renderer) => {
+                        renderer.swap_chain_size()
+                    }
+                    _ => panic!("the test window has no Direct3D 11 renderer"),
+                };
+                let client_size = || {
+                    let mut client = RECT::default();
+                    // SAFETY: the test's HWND is live.
+                    unsafe { GetClientRect(hwnd, &mut client) }.unwrap();
+                    (client.right as u32, client.bottom as u32)
+                };
+                // SAFETY: the test's HWND is live; every call is made on its own thread, and the
+                // messages are answered before they return.
+                unsafe {
+                    let _ = ShowWindow(hwnd, super::SW_SHOWNA);
+                    let before = swap_chain_size();
+                    anyhow::ensure!(
+                        before == client_size(),
+                        "{before:?} against {:?}",
+                        client_size()
+                    );
+
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    anyhow::ensure!(IsIconic(hwnd).as_bool());
+                    // Maximized straight from the taskbar: another size than it left at.
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    let after = swap_chain_size();
+                    anyhow::ensure!(after != before, "the swap chain kept {before:?}");
+                    anyhow::ensure!(
+                        after == client_size(),
+                        "the swap chain is {after:?}, the window {:?}",
+                        client_size()
+                    );
+
+                    // Told to every other window when one is maximized: no size of its own.
+                    SendMessageW(
+                        hwnd,
+                        WM_SIZE,
+                        Some(WPARAM(SIZE_MAXHIDE as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    anyhow::ensure!(swap_chain_size() == after, "SIZE_MAXHIDE resized it");
+
+                    // A second minimize message must not lose the window's frame callback.
+                    let has_frame_callback = || {
+                        let callback = inner.state.callbacks.request_frame.take();
+                        let has = callback.is_some();
+                        inner.state.callbacks.request_frame.set(callback);
+                        has
+                    };
+                    anyhow::ensure!(has_frame_callback(), "no frame callback before");
+                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    SendMessageW(hwnd, WM_SIZE, Some(WPARAM(1)), Some(LPARAM(0)));
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    anyhow::ensure!(has_frame_callback(), "a second minimize lost the callback");
+                }
+                Ok(())
+            },
+        )?
+    }
+
     #[test]
     fn a_window_closed_with_a_drag_over_it_tells_the_helper_the_drag_left() -> anyhow::Result<()> {
         use gpui::WindowBounds;

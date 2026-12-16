@@ -911,6 +911,11 @@ impl D3D11Renderer {
         )
     }
 
+    /// The size of the swap chain, in device pixels.
+    pub fn swap_chain_size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
     /// Resizes the render target, requesting device recovery if the resize fails.
     pub fn resize(&mut self, new_size: Size<DevicePixels>) {
         if let Err(error) = self.try_resize(new_size) {

@@ -309,25 +309,38 @@ impl WindowsWindowInner {
         // reads `IsIconic` at delivery, so one call covers both directions.
         self.report_visibility();
 
-        // Don't resize the renderer when the window is minimized, but record that it was minimized so
-        // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
-        if wparam.0 == SIZE_MINIMIZED as usize {
-            self.state
-                .restore_from_minimized
-                .set(self.state.callbacks.request_frame.take());
+        match wparam.0 as u32 {
+            // A minimized window keeps its renderer as it is and asks for no frames. The frame
+            // callback is kept for the restore; a second `SIZE_MINIMIZED` finds none to take and
+            // must not replace the kept one with nothing.
+            SIZE_MINIMIZED => {
+                if let Some(request_frame) = self.state.callbacks.request_frame.take() {
+                    self.state.restore_from_minimized.set(Some(request_frame));
+                }
+                return Some(0);
+            }
+            SIZE_RESTORED | SIZE_MAXIMIZED => {}
+            // Sent to a window when another one is maximized or restored; its own size is
+            // unchanged, and reading it as a resize made a 1x1 renderer.
+            _ => return Some(0),
+        }
+        // SAFETY: a plain read of the state of this window.
+        if unsafe { IsIconic(self.hwnd) }.as_bool() {
             return Some(0);
         }
 
-        let restore = self.state.restore_from_minimized.take();
-        let should_resize_renderer = restore.is_none();
-        if let Some(restore_from_minimized) = restore {
+        // The window may come back at another size than it left (maximized from the taskbar,
+        // another display or scale meanwhile): the renderer is always given the size, and keeps
+        // its swap chain when it is the same (upstream issue 492).
+        if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
+            let replaced = self.state.callbacks.request_frame.take();
             self.state
                 .callbacks
                 .request_frame
-                .set(Some(restore_from_minimized));
+                .set(replaced.or(Some(restore_from_minimized)));
         }
 
-        self.handle_size_change(should_resize_renderer);
+        self.handle_size_change(true);
         // A window that was minimized asked for no frames (see `Demand::request_for`): back on
         // screen, it gets one.
         self.want_frame();
