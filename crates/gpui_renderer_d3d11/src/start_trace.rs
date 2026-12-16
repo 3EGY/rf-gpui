@@ -19,17 +19,27 @@ use windows::Win32::{
     },
 };
 
-/// 0 not looked at yet, 1 off, 2 on.
+/// 0 not looked at yet, 1 off, 2 on, 3 on and kept in memory (`GPUI_TRACE_START=quiet`).
 static STATE: AtomicU8 = AtomicU8::new(0);
+
+/// The marks of the quiet mode, printed together at the first frame and again once the interface has
+/// moved to the card (a line written to stderr at every mark was enough to make the card's device
+/// take twice as long to make, which changed the very race the trace was meant to show).
+static KEPT: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// Steps that [`mark_once`] already printed.
 static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 #[cold]
 fn look() -> bool {
-    let on = std::env::var_os("GPUI_TRACE_START").is_some();
-    STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
-    on
+    let value = std::env::var_os("GPUI_TRACE_START");
+    let state = match value.as_deref().and_then(|value| value.to_str()) {
+        None => 1,
+        Some("quiet") => 3,
+        Some(_) => 2,
+    };
+    STATE.store(state, Ordering::Relaxed);
+    state != 1
 }
 
 /// Whether the marks are printed.
@@ -37,7 +47,7 @@ fn look() -> bool {
 pub(crate) fn enabled() -> bool {
     match STATE.load(Ordering::Relaxed) {
         1 => false,
-        2 => true,
+        2 | 3 => true,
         _ => look(),
     }
 }
@@ -89,7 +99,19 @@ fn clocks_ms() -> (f64, f64, f64) {
 pub fn mark(step: &'static str) {
     if enabled() {
         let (wall, cpu, mcycles) = clocks_ms();
-        eprintln!("gpui start: {step} at {wall:.1} ms (cpu {cpu:.0} ms, {mcycles:.0} Mcycles)");
+        let line =
+            format!("gpui start: {step} at {wall:.1} ms (cpu {cpu:.0} ms, {mcycles:.0} Mcycles)");
+        if STATE.load(Ordering::Relaxed) != 3 {
+            eprintln!("{line}");
+            return;
+        }
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        kept.push(line);
+        if step == "first frame present returns" || step == "move: the new swap chain is shown" {
+            for line in kept.drain(..) {
+                eprintln!("{line}");
+            }
+        }
     }
 }
 
