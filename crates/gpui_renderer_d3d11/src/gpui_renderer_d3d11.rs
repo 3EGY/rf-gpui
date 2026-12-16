@@ -110,6 +110,23 @@ impl EarlyDevices {
         match joined {
             // (a request for software rendering that came after the thread started)
             Ok(Ok(devices)) if devices.software || !software_rendering_requested() => {
+                // One line per start, so that a log says which device drew the first frame and
+                // which way the start went.
+                log::info!(
+                    "start: first devices are {} ({}), {}",
+                    if devices.software { "WARP" } else { "the card" },
+                    if self.hardware.is_some() {
+                        "fast start: the card's devices are made meanwhile"
+                    } else if devices.software {
+                        "software rendering asked for"
+                    } else {
+                        "normal start: the first window waits for the card's device"
+                    },
+                    match hybrid::gpu_device_ms() {
+                        Some(ms) => format!("the card's device took {ms} ms"),
+                        None => "the card's device is not made yet".to_string(),
+                    }
+                );
                 Ok((devices, self.hardware))
             }
             Ok(Ok(_)) => Ok((DirectXDevices::new()?, None)),
