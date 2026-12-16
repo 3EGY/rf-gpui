@@ -1514,6 +1514,21 @@ unsafe fn read_hdrop_paths(idata_obj: &IDataObject) -> Option<SmallVec<[PathBuf;
     }
 }
 
+/// The paths a drag carries: its `CF_HDROP` paths, or else what the application's reader of
+/// virtual files makes of it (see `dnd_hint::set_virtual_reader`; `fetch` at the drop, when the
+/// files are written).
+///
+/// # Safety
+///
+/// As [`read_hdrop_paths`].
+unsafe fn read_drag_paths(idata_obj: &IDataObject, fetch: bool) -> Option<SmallVec<[PathBuf; 2]>> {
+    // SAFETY: the caller guarantees `idata_obj` is live and on the right thread.
+    if let Some(paths) = unsafe { read_hdrop_paths(idata_obj) } {
+        return Some(paths);
+    }
+    crate::dnd_hint::read_virtual(idata_obj.as_raw(), fetch).map(SmallVec::from_vec)
+}
+
 impl WindowsDragDropHandler {
     fn handle_drag_drop(&self, input: PlatformInput) {
         if let Some(mut func) = self.0.state.callbacks.input.take() {
@@ -1535,7 +1550,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         unsafe {
             let idata_obj = pdataobj.ok()?;
             let cursor_position = POINT { x: pt.x, y: pt.y };
-            if let Some(paths) = read_hdrop_paths(idata_obj) {
+            if let Some(paths) = read_drag_paths(idata_obj, false) {
                 // The effect the application chose, or the one the held keys ask for, as far as
                 // the source allows it (see dnd_hint.rs).
                 crate::dnd_hint::set_allowed(*pdweffect);
@@ -1643,9 +1658,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         // is read at the drop, so the drop reads it again and, when the paths differ, tells the
         // application the drag left and came back with the fresh ones. Dropping from WinRAR failed
         // with "file not found" before. A drag whose paths do not change (File Explorer) is
-        // untouched.
+        // untouched. A drag of virtual files is written now: its files get their real paths here.
         // SAFETY: `idata_obj` is the drop's live data object, on the drop target's own thread.
-        if let Some(fresh) = unsafe { read_hdrop_paths(idata_obj) } {
+        if let Some(fresh) = unsafe { read_drag_paths(idata_obj, true) } {
             if *self.1.borrow() != fresh {
                 *self.1.borrow_mut() = fresh.clone();
                 self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));
