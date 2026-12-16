@@ -29,12 +29,21 @@ use crate::messages::{
 };
 use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
 use crate::window::{
-    CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
+    CaptionButton, CaptionButtonPress, TouchFling, WindowsWindowInner, WindowsWindowState,
     is_window_presentable, start_file_drag,
 };
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+
+/// Milliseconds on a clock that only goes forward (for the finger's speed).
+fn touch_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
 
 fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     let ch = wparam.0;
@@ -135,7 +144,7 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
-            WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
+            WM_MOUSEMOVE => self.handle_touch_move(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
             // Treat double click as a second single click, since we track the double clicks ourselves.
@@ -159,13 +168,13 @@ impl WindowsWindowInner {
             WM_NCMBUTTONUP => {
                 self.handle_nc_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam)
             }
-            WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
+            WM_LBUTTONDOWN => self.handle_touch_press(handle, lparam),
             WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
             WM_MBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam),
             WM_XBUTTONDOWN => {
                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
             }
-            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),
+            WM_LBUTTONUP => self.handle_touch_release(handle, lparam),
             WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, lparam),
             WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, lparam),
             WM_XBUTTONUP => {
@@ -555,6 +564,146 @@ impl WindowsWindowInner {
             })
             .detach();
         Some(0)
+    }
+
+    /// The left press. A finger's is held back until it is known to be a tap, a swipe or a drag
+    /// (see `touch_pan`).
+    fn handle_touch_press(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        // A press ends a fling that still runs: the list stops under the finger.
+        self.state.touch_fling.take();
+        let (x, y) = (lparam.signed_loword() as i32, lparam.signed_hiword() as i32);
+        let touch = crate::touch_pan::from_touch();
+        let held = self
+            .state
+            .touch_pan
+            .borrow_mut()
+            .press(x, y, lparam.0, touch);
+        if !held {
+            return self.handle_mouse_down_msg(handle, MouseButton::Left, lparam);
+        }
+        // The moves and the release come here even when the finger leaves the window.
+        // SAFETY: The receiving HWND belongs to this UI thread.
+        unsafe { SetCapture(handle) };
+        Some(0)
+    }
+
+    /// A move, while a finger's press is held or its swipe runs.
+    fn handle_touch_move(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
+        use crate::touch_pan::OnMove;
+        if !self.state.touch_pan.borrow().busy() {
+            return self.handle_mouse_move_msg(handle, lparam, wparam);
+        }
+        let (x, y) = (lparam.signed_loword() as i32, lparam.signed_hiword() as i32);
+        let down = MODIFIERKEYS_FLAGS(wparam.loword() as u32).contains(MK_LBUTTON);
+        let scale_factor = self.state.scale_factor.get();
+        let (step, origin) = {
+            let mut pan = self.state.touch_pan.borrow_mut();
+            let step = pan.moved(
+                x,
+                y,
+                down,
+                crate::touch_pan::SLOP * scale_factor,
+                touch_now_ms(),
+            );
+            (step, pan.origin())
+        };
+        match step {
+            OnMove::Pass => {
+                if !down {
+                    // SAFETY: Releases this thread's capture, which the held press took.
+                    unsafe { ReleaseCapture().log_err() };
+                }
+                self.handle_mouse_move_msg(handle, lparam, wparam)
+            }
+            OnMove::Swallow => Some(0),
+            OnMove::Release(held) => {
+                self.handle_mouse_down_msg(handle, MouseButton::Left, LPARAM(held));
+                self.handle_mouse_move_msg(handle, lparam, wparam)
+            }
+            OnMove::Scroll(way) => {
+                self.touch_scroll(origin, way, TouchPhase::Moved);
+                Some(0)
+            }
+        }
+    }
+
+    /// The left release: a tap's click, the end of a swipe, or the app's own.
+    fn handle_touch_release(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        use crate::touch_pan::OnUp;
+        let (step, origin) = {
+            let mut pan = self.state.touch_pan.borrow_mut();
+            (pan.release(touch_now_ms()), pan.origin())
+        };
+        match step {
+            OnUp::Pass => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),
+            OnUp::Tap(held) => {
+                self.handle_mouse_down_msg(handle, MouseButton::Left, LPARAM(held));
+                self.handle_mouse_up_msg(handle, MouseButton::Left, lparam)
+            }
+            OnUp::Swiped(speed) => {
+                // SAFETY: Releases this thread's capture, which the held press took.
+                unsafe { ReleaseCapture().log_err() };
+                if speed == 0.0 {
+                    self.touch_scroll(origin, 0.0, TouchPhase::Ended);
+                } else {
+                    let scale_factor = self.state.scale_factor.get();
+                    self.state.touch_fling.replace(Some(TouchFling {
+                        fling: crate::touch_pan::Fling { speed },
+                        position: logical_point(origin.0 as f32, origin.1 as f32, scale_factor),
+                        scale_factor,
+                        // So the very next frame already moves.
+                        last: std::time::Instant::now() - std::time::Duration::from_millis(12),
+                    }));
+                }
+                Some(0)
+            }
+        }
+    }
+
+    /// A swipe's scroll event: `way` physical pixels down, for what is under the place the finger
+    /// came down at.
+    fn touch_scroll(&self, origin: (i32, i32), way: f32, phase: TouchPhase) {
+        let scale_factor = self.state.scale_factor.get();
+        self.dispatch_scroll(PlatformInput::Scroll(ScrollEvent {
+            position: logical_point(origin.0 as f32, origin.1 as f32, scale_factor),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(way / scale_factor))),
+            modifiers: current_modifiers(),
+            touch_phase: phase,
+            source: ScrollSource::Pointer,
+        }));
+    }
+
+    /// The next slice of a swipe's fling, if one runs. Called once a frame.
+    fn touch_fling_step(&self) -> Option<PlatformInput> {
+        let mut slot = self.state.touch_fling.borrow_mut();
+        let fling = slot.as_mut()?;
+        let now = std::time::Instant::now();
+        let dt = (now - fling.last).as_secs_f32().clamp(0.001, 0.05);
+        fling.last = now;
+        let (position, scale_factor) = (fling.position, fling.scale_factor);
+        let (way, phase) = match fling.fling.step(dt) {
+            Some(way) => (way, TouchPhase::Moved),
+            None => {
+                *slot = None;
+                (0.0, TouchPhase::Ended)
+            }
+        };
+        Some(PlatformInput::Scroll(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(way / scale_factor))),
+            modifiers: current_modifiers(),
+            touch_phase: phase,
+            source: ScrollSource::Pointer,
+        }))
+    }
+
+    /// Gives the app a scroll event the platform made itself.
+    fn dispatch_scroll(&self, event: PlatformInput) {
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return;
+        };
+        func(event);
+        self.state.callbacks.input.set(Some(func));
     }
 
     fn handle_mouse_down_msg(
@@ -1744,6 +1893,11 @@ impl WindowsWindowInner {
                 }
                 self.state.callbacks.input.set(Some(func));
             }
+        }
+
+        // One slice of a finger's fling.
+        if let Some(event) = self.touch_fling_step() {
+            self.dispatch_scroll(event);
         }
 
         let force_render = force_render || self.state.force_render_pending.take();

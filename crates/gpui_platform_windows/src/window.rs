@@ -207,6 +207,17 @@ struct WindowsWindowState {
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
     pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    /// This window's finger, and the scroll that runs out after a swipe (see `touch_pan`).
+    touch_pan: RefCell<crate::touch_pan::Pan>,
+    touch_fling: RefCell<Option<TouchFling>>,
+}
+
+/// A swipe's scroll running out: where the finger came down, and when the last step was made.
+struct TouchFling {
+    fling: crate::touch_pan::Fling,
+    position: Point<Pixels>,
+    scale_factor: f32,
+    last: std::time::Instant,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -288,6 +299,8 @@ impl WindowsWindowState {
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
+            touch_pan: RefCell::default(),
+            touch_fling: RefCell::new(None),
         })
     }
 
