@@ -1,7 +1,9 @@
 //! One window with some text, for measuring how soon the first frame arrives
 //! (`GPUI_TRACE_START=1`, see `crates/gpui_renderer_d3d11/src/start_trace.rs`).
 //! `GPUI_PROBE_X` and `GPUI_PROBE_Y` place the window, `GPUI_PROBE_W` and `GPUI_PROBE_H` size it (a
-//! program's window is large, and what a frame costs on the CPU depends on its size). `GPUI_PROBE_BUSY_MS=<ms>` keeps the window
+//! program's window is large, and what a frame costs on the CPU depends on its size).
+//! `GPUI_PROBE_ROWS=<n>` adds that many rows of coloured cells with text, a file list's worth of
+//! content, so that a frame has something to draw. `GPUI_PROBE_BUSY_MS=<ms>` keeps the window
 //! drawing a changing colour for that long after the first frame, as a program does while its
 //! content arrives.
 
@@ -15,6 +17,7 @@ struct Probe {
     started: std::time::Instant,
     busy_ms: u128,
     frames: u32,
+    rows: u32,
 }
 
 impl Render for Probe {
@@ -24,8 +27,10 @@ impl Render for Probe {
             window.request_animation_frame();
             self.frames += 1;
         }
+        let rows = self.rows;
         div()
             .flex()
+            .flex_col()
             .size_full()
             .justify_center()
             .items_center()
@@ -38,6 +43,26 @@ impl Render for Probe {
             .text_xl()
             .text_color(rgb(0xffffff))
             .child("start probe: first frame")
+            .children((0..rows).map(|row| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .p_1()
+                    .border_b_1()
+                    .border_color(rgb(0x2f8f70))
+                    .children((0..6).map(move |cell| {
+                        div()
+                            .w(px(150.0))
+                            .px_2()
+                            .rounded_md()
+                            .bg(rgb(0x1e6f50 + ((row + cell) % 5) * 0x080808))
+                            .text_sm()
+                            .child(format!(
+                                "name {row}.{cell} 2026-12-16 {} KB",
+                                row * 7 + cell
+                            ))
+                    }))
+            }))
     }
 }
 
@@ -70,6 +95,7 @@ fn main() {
                     started: std::time::Instant::now(),
                     busy_ms: number("GPUI_PROBE_BUSY_MS", 0.0) as u128,
                     frames: 0,
+                    rows: number("GPUI_PROBE_ROWS", 0.0) as u32,
                 })
             },
         )
