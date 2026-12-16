@@ -1024,8 +1024,8 @@ impl WindowResources {
         this.state.pending_show.set(Some(show));
 
         if params.show && show_at_creation() {
-            // As the first fork did, for a comparison: the window is shown now, with whatever
-            // backdrop it has, and its first frame follows once the caller has returned.
+            // The window is shown now, with the backdrop it has, and its first frame follows once
+            // the caller has returned (see `show_at_creation`).
             if let Some(show) = this.state.pending_show.take() {
                 this.show_now(show);
             }
@@ -1050,12 +1050,18 @@ impl WindowResources {
     }
 }
 
-/// `GPUI_SHOW_AT_CREATION=1`: a window is shown as soon as it is made, before its first frame is
-/// presented, as the first fork did. Read once; off by default (the window is shown with its first
-/// frame, so it never appears empty).
+/// Whether a window is shown as soon as it is made, before its first frame is presented, as the
+/// first fork did. On by default; `GPUI_SHOW_AT_CREATION=0` shows it with its first frame instead
+/// (read once).
+///
+/// Shown at creation, a window that an application draws its own backdrop under has that
+/// backdrop from the first moment: the backdrop's engine needs a visible window to start. Shown
+/// with the first frame, such a window stood on its plain material for about 170 ms and then
+/// changed (measured on a window opened by an already running process), and it was visible about
+/// 29 ms later.
 fn show_at_creation() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("GPUI_SHOW_AT_CREATION").is_some_and(|value| value == "1"))
+    *ON.get_or_init(|| std::env::var_os("GPUI_SHOW_AT_CREATION").is_none_or(|value| value != "0"))
 }
 
 impl rwh::HasWindowHandle for WindowsWindow {
