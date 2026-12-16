@@ -39,3 +39,4 @@ with the upstream commit, so nobody ports it twice.
 | Change of the old fork | Upstream |
 |---|---|
 | 4f03d45: the pointer leaving a window is told to the elements (`MouseExited`) | `b63557cb` gpui_platform_windows: Send `MouseExited` when the pointer leaves a window (#326), in `handle_mouse_leave_msg` |
+| 4af70d9: a window that is not being presented (hidden, minimized) gets no frames | `VsyncWindows::request_frames` in `window/registry.rs` skips a window that is not presentable (not visible, minimized or cloaked) and tells it when that changes. The other half, that such a window's own asks (the core asks again at the end of every effect cycle) must not wake the vsync thread, is in the demand-driven row above (`Demand::request_for`), because upstream's thread never parks |
