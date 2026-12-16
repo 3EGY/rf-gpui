@@ -1124,9 +1124,17 @@ impl WindowsPlatformInner {
             return false;
         }
 
-        self.windows
-            .get(msg.hwnd)
-            .is_some_and(|window| window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0))
+        let Some(window) = self.windows.get(msg.hwnd) else {
+            return false;
+        };
+        // A key that comes while a task runs is kept for the end of the task (see `reentry`).
+        // Giving it to the app here first, as a key the app does not take goes on to the window
+        // procedure where it is kept and replayed, told the app twice, and its character twice.
+        if crate::reentry::in_task() {
+            crate::reentry::keep(msg.hwnd, msg.message, msg.wParam, msg.lParam);
+            return true;
+        }
+        window.handle_keydown_msg(msg.wParam, msg.lParam) == Some(0)
     }
 
     /// Calls `project` to project to the corresponding callback field, removes it from callbacks, calls `f` with the callback and then puts the callback back.
