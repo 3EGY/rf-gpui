@@ -25,7 +25,7 @@ use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
 use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
 use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
-    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
+    WM_GPUI_REPLAY_BOUNDS, WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
 };
 use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
 use crate::window::{
@@ -60,6 +60,22 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // The app is in the middle of a task and cannot take this now (see `reentry`): the
+        // pointer's messages, the keys and the "read your bounds again" note are kept and come
+        // back when the task has ended.
+        if crate::reentry::in_task() {
+            if crate::reentry::is_mouse_message(msg)
+                || crate::reentry::is_key_message(msg)
+                || msg == WM_GPUI_REPLAY_BOUNDS
+            {
+                crate::reentry::keep(handle, msg, wparam, lparam);
+                return Some(0);
+            }
+            // Made again from its key when the key comes back: see `reentry::is_char_message`.
+            if crate::reentry::is_char_message(msg) {
+                return Some(0);
+            }
+        }
         match msg {
             // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
             // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
@@ -72,6 +88,7 @@ impl WindowsWindowInner {
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
+            WM_GPUI_REPLAY_BOUNDS => self.handle_replay_bounds(),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -163,7 +180,13 @@ impl WindowsWindowInner {
                 WindowsDisplay::display_id_for_monitor(monitor),
             )?);
         }
-        self.state.notify_moved();
+        // In a task the app is held: the move is told when the task ends (see `reentry`), and
+        // calling now only logged "RefCell already borrowed".
+        if crate::reentry::in_task() {
+            crate::reentry::note_bounds(handle);
+        } else {
+            self.state.notify_moved();
+        }
         Some(0)
     }
 
@@ -216,10 +239,26 @@ impl WindowsWindowInner {
         if should_resize_renderer {
             self.state.renderer.borrow_mut().resize(device_size);
         }
-        if let Some(mut callback) = self.state.callbacks.resize.take() {
+        // In a task the app is held: the size is told when the task ends (see `reentry`).
+        if crate::reentry::in_task() {
+            crate::reentry::note_bounds(self.hwnd);
+        } else if let Some(mut callback) = self.state.callbacks.resize.take() {
             callback(self.state.content_size(), self.state.scale_factor.get());
             self.state.callbacks.resize.set(Some(callback));
         }
+    }
+
+    /// The size and the place were changed while the app was in a task and may not have reached
+    /// it (see `reentry`): they are read from the window and told again, now that nothing is
+    /// borrowed. The same size told twice changes nothing.
+    fn handle_replay_bounds(&self) -> Option<isize> {
+        // A minimized window has no client size to tell; its restore sends `WM_SIZE` itself.
+        // SAFETY: a plain read of the state of this window.
+        if !unsafe { IsIconic(self.hwnd) }.as_bool() {
+            self.handle_size_change(true);
+        }
+        self.state.notify_moved();
+        Some(0)
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
@@ -1070,12 +1109,20 @@ impl WindowsWindowInner {
             return None;
         }
 
+        // In a task the app is held and the callback cannot borrow it: the last answer stands in
+        // (see `reentry`).
         let callback = &self.state.callbacks.hit_test_window_control;
-        let area = callback.take().and_then(|mut hit_test| {
-            let area = hit_test();
-            callback.set(Some(hit_test));
+        let area = if crate::reentry::in_task() {
+            self.state.last_control_area.get()
+        } else {
+            let area = callback.take().and_then(|mut hit_test| {
+                let area = hit_test();
+                callback.set(Some(hit_test));
+                area
+            });
+            self.state.last_control_area.set(area);
             area
-        });
+        };
         let drag_area = match area {
             Some(WindowControlArea::Close) => Some(HTCLOSE as isize),
             Some(WindowControlArea::Max) if self.is_resizable => Some(HTMAXBUTTON as isize),

@@ -185,6 +185,10 @@ struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     force_render_pending: Cell<bool>,
+    /// The window control area the last hit test outside a task found: a hit test asked while a
+    /// task holds the app is answered from it (rustyfiles: two "RefCell already borrowed" errors
+    /// a second in the log). See `reentry`.
+    last_control_area: Cell<Option<WindowControlArea>>,
 
     click_state: ClickState,
     /// Windows owns the cursor on resize borders until the next WM_SETCURSOR.
@@ -271,6 +275,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            last_control_area: Cell::new(None),
             click_state,
             resizing_cursor: Cell::new(false),
             caption_button_press: Cell::new(caption_button_press),

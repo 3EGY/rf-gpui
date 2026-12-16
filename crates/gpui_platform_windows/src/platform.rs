@@ -182,6 +182,7 @@ impl WindowsPlatform {
     /// Runs the native message loop for hidden test windows without a GPU or vsync.
     #[cfg(test)]
     pub(crate) fn for_window_tests() -> Result<Self> {
+        crate::reentry::outside_task_for_tests();
         let platform = Self::create(false)?;
         platform
             .inner
