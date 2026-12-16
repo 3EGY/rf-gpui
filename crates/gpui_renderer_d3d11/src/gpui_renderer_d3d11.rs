@@ -121,8 +121,11 @@ struct DeviceSlot {
     /// The card's devices, still being made while WARP's are in use (the fast start). The frame
     /// thread takes them once and moves the windows when they are made.
     upgrade: Mutex<Option<JoinHandle<Result<DirectXDevices>>>>,
-    /// The card's devices were being made when the first ones were taken over (the frame thread
-    /// takes `upgrade` at once, so this stays for whoever asks later).
+    /// The card's devices are being made and the windows are to move to them: set when the first
+    /// ones are taken over (the frame thread takes `upgrade` at once, so this stays for whoever
+    /// asks later) and cleared by `planned_move` as soon as it is known that no move will come
+    /// (the card cannot make devices, or is not wanted any more). A hold on frames that outlives
+    /// that makes every window made later skip its frames for 300 ms for nothing.
     upgrade_started: AtomicBool,
 }
 
@@ -356,6 +359,11 @@ impl D3D11Session {
         retry_at: &mut Option<Instant>,
     ) -> Option<DirectXDevices> {
         let wanted = hybrid::wanted_software();
+        if wanted && software_in_use {
+            // The card is not wanted (the application chose the CPU after the start, or there is
+            // no card): the first devices are the ones to keep, and nothing is to be waited for.
+            self.devices.upgrade_started.store(false, Ordering::Relaxed);
+        }
         if moving.is_none() {
             // (the fast start: the card's devices were started with the first ones)
             *moving = self
@@ -383,11 +391,13 @@ impl D3D11Session {
             Ok(Ok(devices)) => devices,
             Ok(Err(err)) => {
                 log::warn!("the devices for the move could not be made: {err:#}");
+                self.devices.upgrade_started.store(false, Ordering::Relaxed);
                 *retry_at = Some(Instant::now() + Duration::from_secs(30));
                 return None;
             }
             Err(_) => {
                 log::warn!("the devices for the move could not be made (the thread panicked)");
+                self.devices.upgrade_started.store(false, Ordering::Relaxed);
                 *retry_at = Some(Instant::now() + Duration::from_secs(30));
                 return None;
             }
@@ -395,11 +405,16 @@ impl D3D11Session {
         if devices.software != software {
             // Asked for the card's and given WARP's: there is no card to move to.
             hybrid::note_hardware_unavailable();
+            self.devices.upgrade_started.store(false, Ordering::Relaxed);
             return None;
         }
         // (the wish may have changed while they were made: they are dropped, and the next look
         // starts again)
-        (devices.software == hybrid::wanted_software()).then_some(devices)
+        let still_wanted = devices.software == hybrid::wanted_software();
+        if !still_wanted {
+            self.devices.upgrade_started.store(false, Ordering::Relaxed);
+        }
+        still_wanted.then_some(devices)
     }
 }
 
@@ -441,11 +456,75 @@ mod early_devices_tests {
 
     #[test]
     fn devices_made_on_a_helper_thread_come_to_the_session() -> Result<()> {
+        let _state = hybrid::TEST_STATE.lock();
         let early = EarlyDevices::start().expect("a thread can be started");
         let session = D3D11Session::with_early_devices(Some(early), false)?;
         // The hand-off waited for the thread: the device exists and works.
         unsafe { session.devices.get()?.device.GetDeviceRemovedReason() }?;
         assert!(session.uses_direct_composition());
+        Ok(())
+    }
+
+    /// A session on WARP that is told the card's devices are being made, the handle being
+    /// `upgrade`.
+    fn session_waiting_for(upgrade: JoinHandle<Result<DirectXDevices>>) -> Result<D3D11Session> {
+        let session = D3D11Session::with_early_devices(None, false)?;
+        session
+            .devices
+            .upgrade_started
+            .store(true, Ordering::Relaxed);
+        *session.devices.upgrade.lock() = Some(upgrade);
+        Ok(session)
+    }
+
+    /// Looks at the planned move until the card's devices are taken over or given up.
+    fn look_until_settled(session: &D3D11Session, software_in_use: bool) -> Option<DirectXDevices> {
+        let mut moving = None;
+        let mut retry_at = None;
+        for _ in 0..500 {
+            if let Some(devices) = session.planned_move(software_in_use, &mut moving, &mut retry_at)
+            {
+                return Some(devices);
+            }
+            if moving.is_none() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("the card's devices were never settled");
+    }
+
+    #[test]
+    fn the_hold_on_frames_ends_when_the_card_cannot_make_its_devices() -> Result<()> {
+        let _state = hybrid::TEST_STATE.lock();
+        let session = session_waiting_for(std::thread::spawn(|| {
+            Err(anyhow::anyhow!("no card in this test"))
+        }))?;
+        assert!(look_until_settled(&session, true).is_none());
+        // Windows made from now on have nothing to wait for.
+        assert!(!session.devices.upgrade_started.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn the_hold_on_frames_ends_when_the_card_is_not_wanted_any_more() -> Result<()> {
+        let _state = hybrid::TEST_STATE.lock();
+        let _mode = hybrid::TestMode::set(hybrid::RendererMode::Cpu);
+        // (what the application does after the start when the user chose the CPU renderer: the
+        // card's devices are still being made, and are of no use)
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let session = session_waiting_for(std::thread::spawn(move || {
+            wait.recv().ok();
+            Err(anyhow::anyhow!("not made in this test"))
+        }))?;
+        let (mut moving, mut retry_at) = (None, None);
+        assert!(
+            session
+                .planned_move(true, &mut moving, &mut retry_at)
+                .is_none()
+        );
+        assert!(!session.devices.upgrade_started.load(Ordering::Relaxed));
+        drop(release);
         Ok(())
     }
 }

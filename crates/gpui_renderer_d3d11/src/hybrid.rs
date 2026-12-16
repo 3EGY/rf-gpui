@@ -618,6 +618,31 @@ impl Drop for GpuCounter {
     }
 }
 
+/// The statics above are shared by every test of this process: a test that sets or reads them holds
+/// this for its whole length.
+#[cfg(test)]
+pub(crate) static TEST_STATE: Mutex<()> = Mutex::new(());
+
+/// Sets a mode for a test and puts `Auto` back when the test ends, also when it fails.
+#[cfg(test)]
+pub(crate) struct TestMode;
+
+#[cfg(test)]
+impl TestMode {
+    pub(crate) fn set(mode: RendererMode) -> Self {
+        set_mode(mode);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMode {
+    fn drop(&mut self) {
+        set_mode(RendererMode::Auto);
+        set_software_rendering(false);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,7 +779,8 @@ mod tests {
 
     #[test]
     fn what_is_wanted_follows_the_mode() {
-        // (the statics are shared by the tests of this process: this one is the only to touch them)
+        let _state = TEST_STATE.lock();
+        let _restore = TestMode::set(RendererMode::Auto);
         set_software_rendering(false);
         set_mode(RendererMode::Auto);
         assert!(!wanted_software());
