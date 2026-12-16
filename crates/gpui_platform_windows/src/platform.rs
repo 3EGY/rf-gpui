@@ -44,6 +44,7 @@ use crate::dispatcher::ForegroundQueue;
 use crate::display::WindowsDisplay;
 use crate::graphics::{
     EarlyGraphics, GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics, start_early_graphics,
+    start_mark,
 };
 use crate::keyboard::WindowsKeyboardLayout;
 use crate::messages::{
@@ -183,9 +184,12 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
+        start_mark("platform creation begins");
         // Started before anything else: the devices are made while the rest is set up.
         let early_graphics = (!headless).then(start_early_graphics).flatten();
-        Self::create(headless, early_graphics)
+        let platform = Self::create(headless, early_graphics);
+        start_mark("platform creation ends");
+        platform
     }
 
     /// Runs the native message loop for hidden test windows without a GPU or vsync.
@@ -223,7 +227,10 @@ impl WindowsPlatform {
         // A platform that can become windowed needs the real text system from the start: the app
         // keeps the one it's created with.
         let text_system: Arc<dyn PlatformTextSystem> = if !headless {
-            Arc::new(DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?)
+            let text_system =
+                DirectWriteTextSystem::new().context("Error creating DirectWriteTextSystem")?;
+            start_mark("text system made");
+            Arc::new(text_system)
         } else {
             Arc::new(gpui::NoopTextSystem::new())
         };
@@ -555,7 +562,9 @@ impl Platform for WindowsPlatform {
         if self.window_resources.is_some() {
             self.connect_initially();
         }
+        start_mark("launch callback begins");
         on_finish_launching();
+        start_mark("launch callback returns");
 
         while self.inner.dispatch_next_message() {}
         self.inner.shutdown();
@@ -700,7 +709,10 @@ impl Platform for WindowsPlatform {
             .window_resources
             .as_ref()
             .context("cannot open windows while headless")?;
-        resources.open(handle, options, graphics)
+        crate::graphics::start_mark_once("first window creation begins");
+        let window = resources.open(handle, options, graphics);
+        crate::graphics::start_mark_once("first window creation ends");
+        window
     }
 
     fn window_appearance(&self) -> WindowAppearance {

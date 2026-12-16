@@ -109,6 +109,7 @@ impl DirectXDevices {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
+        crate::start_trace::mark("DXGI factory made");
 
         let mut created = None;
         if !software_wanted {
@@ -249,6 +250,7 @@ fn adapters_in_order(dxgi_factory: &IDXGIFactory6) -> Vec<IDXGIAdapter1> {
             all.push(adapter);
         }
     }
+    crate::start_trace::mark("adapters listed");
     let preference = user_gpu_preference();
     if preference != 0 {
         log::info!(
@@ -279,6 +281,7 @@ fn adapters_in_order(dxgi_factory: &IDXGIFactory6) -> Vec<IDXGIAdapter1> {
             log::info!("GPU: the adapter the primary monitor is connected to goes first");
         }
     }
+    crate::start_trace::mark("adapters ordered");
     all
 }
 
@@ -311,6 +314,7 @@ fn get_adapter(dxgi_factory: &IDXGIFactory6, debug_layer_available: bool) -> Res
         )
         .log_err()
         {
+            crate::start_trace::mark("D3D11 device made");
             return Ok((adapter, device, context.unwrap(), feature_level));
         }
     }

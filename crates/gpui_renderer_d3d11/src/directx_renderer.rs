@@ -264,6 +264,7 @@ impl D3D11Renderer {
         font_rendering_params: FontRenderingParams,
         invalidate_devices: Arc<AtomicBool>,
     ) -> Result<Self> {
+        crate::start_trace::mark_once("renderer begins");
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Creating DirectX devices")?;
@@ -271,11 +272,14 @@ impl D3D11Renderer {
 
         let resources =
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
+        crate::start_trace::mark_once("swap chain made");
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
+        crate::start_trace::mark_once("pipelines made");
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        crate::start_trace::mark_once("renderer made");
 
         Ok(Self {
             target,
@@ -489,8 +493,10 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        crate::start_trace::mark_once("first frame draw begins");
         self.render(scene, clear_color(background_appearance))?;
         self.present()?;
+        crate::start_trace::mark_once("first frame present returns");
         Ok(())
     }
 

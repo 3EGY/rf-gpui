@@ -5,6 +5,7 @@ mod directx_devices;
 mod directx_renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
+mod start_trace;
 
 use std::sync::{
     Arc,
@@ -22,6 +23,7 @@ pub use directx_devices::{gpu_device_ms, set_software_rendering, software_render
 pub use directx_renderer::{D3D11Renderer, set_refresh_period};
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
+pub use start_trace::{mark as start_mark, mark_once as start_mark_once};
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
@@ -48,13 +50,19 @@ impl EarlyDevices {
     pub fn start() -> Option<Self> {
         std::thread::Builder::new()
             .name("gpui-devices".into())
-            .spawn(DirectXDevices::new)
+            .spawn(|| {
+                start_trace::mark("device thread begins");
+                DirectXDevices::new()
+            })
             .ok()
             .map(Self)
     }
 
     fn finish(self) -> Result<DirectXDevices> {
-        match self.0.join() {
+        start_trace::mark("devices join begins");
+        let joined = self.0.join();
+        start_trace::mark("devices taken over");
+        match joined {
             // (a request for software rendering that came after the thread started)
             Ok(Ok(devices)) if devices.software || !software_rendering_requested() => Ok(devices),
             Ok(Ok(_)) => DirectXDevices::new(),

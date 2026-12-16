@@ -15,6 +15,20 @@ pub(crate) use gpui_renderer_d3d11::EarlyDevices as EarlyGraphics;
 #[cfg(not(feature = "d3d11"))]
 pub(crate) enum EarlyGraphics {}
 
+/// A start-up trace mark (`GPUI_TRACE_START`), see `gpui_renderer_d3d11::start_mark`.
+#[inline]
+pub(crate) fn start_mark(_step: &'static str) {
+    #[cfg(feature = "d3d11")]
+    gpui_renderer_d3d11::start_mark(_step);
+}
+
+/// The same for a step that comes again and again: only the first one is printed.
+#[inline]
+pub(crate) fn start_mark_once(_step: &'static str) {
+    #[cfg(feature = "d3d11")]
+    gpui_renderer_d3d11::start_mark_once(_step);
+}
+
 /// Starts making the devices now. `None` where there is nothing to start.
 pub(crate) fn start_early_graphics() -> Option<EarlyGraphics> {
     #[cfg(feature = "d3d11")]
