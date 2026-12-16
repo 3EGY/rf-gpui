@@ -29,12 +29,59 @@ use crate::messages::{
 };
 use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
 use crate::window::{
-    CaptionButton, CaptionButtonPress, TouchFling, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, start_file_drag,
+    CaptionButton, CaptionButtonPress, SMOOTH_SCROLL, Smooth, TouchFling, WindowsWindowInner,
+    WindowsWindowState, is_window_presentable, start_file_drag,
 };
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+
+/// `WHEEL_PAGESCROLL` of `winuser.h`: the wheel scrolls one screen a notch.
+const WHEEL_PAGESCROLL: u32 = u32::MAX;
+
+/// Time constant of the exponential ease-out of a smooth wheel scroll: a notch is done in about
+/// 135 ms. It was 240 ms (55 ms): the last 70 ms of each notch moved the list by less than a
+/// pixel a frame, each such frame a full draw. Measured in rustyfiles (fast profile, 3,000 files,
+/// 20 single notches 400 ms apart, three runs each): CPU while scrolling 3.11 s -> 2.20 s.
+/// Continuous scrolling (a notch every 16 ms) is unchanged: the frames come at the display's rate
+/// either way.
+const SMOOTH_TAU: f32 = 0.040;
+
+/// A notch is done when less than this many lines of it are left.
+const SMOOTH_DONE: f32 = 0.1;
+
+/// The part of `remaining` lines to scroll in a frame of `dt` seconds, and whether that ends the
+/// scroll.
+fn smooth_slice(remaining: Point<f32>, dt: f32) -> (Point<f32>, bool) {
+    let done = remaining.x.abs() < SMOOTH_DONE && remaining.y.abs() < SMOOTH_DONE;
+    if done {
+        return (remaining, true);
+    }
+    let k = 1.0 - (-dt / SMOOTH_TAU).exp();
+    (
+        Point {
+            x: remaining.x * k,
+            y: remaining.y * k,
+        },
+        false,
+    )
+}
+
+/// What a turn of the wheel is, for the app: lines, or the height of the window when the wheel is
+/// set to one screen at a time (`WHEEL_PAGESCROLL` is `u32::MAX`, which as a number of lines would
+/// scroll a list to its end at once). `amount` is the lines (the characters with Shift) the system
+/// settings give for a notch.
+fn wheel_scroll_delta(notches: f32, amount: u32, shift: bool, height: Pixels) -> ScrollDelta {
+    if amount == WHEEL_PAGESCROLL && !shift {
+        return ScrollDelta::Pixels(point(px(0.0), height * notches));
+    }
+    let distance = notches * amount as f32;
+    ScrollDelta::Lines(if shift {
+        point(distance, 0.0)
+    } else {
+        point(0.0, distance)
+    })
+}
 
 /// Milliseconds on a clock that only goes forward (for the finger's speed).
 fn touch_now_ms() -> u64 {
@@ -862,10 +909,6 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         let modifiers = current_modifiers();
-
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
         let scale_factor = self.state.scale_factor.get();
         let wheel_scroll_amount = match modifiers.shift {
             true => self
@@ -880,25 +923,56 @@ impl WindowsWindowInner {
                 .get(),
         };
 
-        let wheel_distance =
-            (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32;
+        let notches = wparam.signed_hiword() as f32 / WHEEL_DELTA as f32;
+        let delta = wheel_scroll_delta(
+            notches,
+            wheel_scroll_amount,
+            modifiers.shift,
+            self.state.content_size().height,
+        );
         let mut cursor_point = POINT {
             x: lparam.signed_loword().into(),
             y: lparam.signed_hiword().into(),
         };
         unsafe { ScreenToClient(handle, &mut cursor_point).ok().log_err() };
+        let position = logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor);
+
+        // Smooth scrolling. Whole wheel notches (a classic mouse) are not applied at once but
+        // spread over the next frames (see `smooth_step`); precision touchpads already send
+        // fine-grained deltas, Ctrl+wheel (zoom) must stay discrete, and a wheel set to one
+        // screen at a time stays a page scroll.
+        let notch = wparam.signed_hiword() % WHEEL_DELTA as i16 == 0;
+        if let ScrollDelta::Lines(add) = delta
+            && SMOOTH_SCROLL.load(std::sync::atomic::Ordering::Relaxed)
+            && notch
+            && !modifiers.control
+        {
+            let mut slot = self.state.smooth_scroll.borrow_mut();
+            let smooth = slot.get_or_insert_with(|| Smooth {
+                remaining: Point { x: 0.0, y: 0.0 },
+                position,
+                modifiers,
+                // So the very next frame already moves.
+                last: std::time::Instant::now() - std::time::Duration::from_millis(12),
+            });
+            // Reversing direction drops what is left of the old scroll.
+            if smooth.remaining.y * add.y < 0.0 || smooth.remaining.x * add.x < 0.0 {
+                smooth.remaining = Point { x: 0.0, y: 0.0 };
+            }
+            smooth.remaining.x += add.x;
+            smooth.remaining.y += add.y;
+            smooth.position = position;
+            smooth.modifiers = modifiers;
+            // The next vblank's frame plays it.
+            return Some(0);
+        }
+
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return Some(1);
+        };
         let input = PlatformInput::Scroll(ScrollEvent {
-            position: logical_point(cursor_point.x as f32, cursor_point.y as f32, scale_factor),
-            delta: ScrollDelta::Lines(match modifiers.shift {
-                true => Point {
-                    x: wheel_distance,
-                    y: 0.0,
-                },
-                false => Point {
-                    y: wheel_distance,
-                    x: 0.0,
-                },
-            }),
+            position,
+            delta,
             modifiers,
             touch_phase: TouchPhase::Moved,
             source: ScrollSource::Pointer,
@@ -907,6 +981,29 @@ impl WindowsWindowInner {
         self.state.callbacks.input.set(Some(func));
 
         if handled { Some(0) } else { Some(1) }
+    }
+
+    /// The next slice of a pending smooth wheel scroll, if any. Called once a frame.
+    fn smooth_step(&self) -> Option<PlatformInput> {
+        let mut slot = self.state.smooth_scroll.borrow_mut();
+        let smooth = slot.as_mut()?;
+        let now = std::time::Instant::now();
+        let dt = now.saturating_duration_since(smooth.last).as_secs_f32();
+        smooth.last = now;
+        let (step, done) = smooth_slice(smooth.remaining, dt.clamp(0.001, 0.05));
+        smooth.remaining.x -= step.x;
+        smooth.remaining.y -= step.y;
+        let event = PlatformInput::Scroll(ScrollEvent {
+            position: smooth.position,
+            delta: ScrollDelta::Lines(step),
+            modifiers: smooth.modifiers,
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        if done {
+            *slot = None;
+        }
+        Some(event)
     }
 
     fn handle_mouse_horizontal_wheel_msg(
@@ -1895,6 +1992,10 @@ impl WindowsWindowInner {
             }
         }
 
+        // One step of a smooth wheel scroll.
+        if let Some(event) = self.smooth_step() {
+            self.dispatch_scroll(event);
+        }
         // One slice of a finger's fling.
         if let Some(event) = self.touch_fling_step() {
             self.dispatch_scroll(event);
@@ -2210,6 +2311,58 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn a_wheel_set_to_a_screen_at_a_time_stays_a_page_scroll() {
+        use super::{WHEEL_PAGESCROLL, wheel_scroll_delta};
+        use gpui::{ScrollDelta, px};
+
+        // Three lines a notch: lines, up positive.
+        let ScrollDelta::Lines(lines) = wheel_scroll_delta(-2.0, 3, false, px(800.0)) else {
+            panic!("lines")
+        };
+        assert_eq!((lines.x, lines.y), (0.0, -6.0));
+        // Shift takes the characters, and sideways.
+        let ScrollDelta::Lines(sideways) = wheel_scroll_delta(1.0, 3, true, px(800.0)) else {
+            panic!("lines")
+        };
+        assert_eq!((sideways.x, sideways.y), (3.0, 0.0));
+        // A screen at a time: the window's height in pixels, never a count of billions of lines.
+        let ScrollDelta::Pixels(page) = wheel_scroll_delta(1.0, WHEEL_PAGESCROLL, false, px(800.0))
+        else {
+            panic!("pixels")
+        };
+        assert_eq!((page.x, page.y), (px(0.0), px(800.0)));
+        let ScrollDelta::Pixels(back) =
+            wheel_scroll_delta(-1.0, WHEEL_PAGESCROLL, false, px(800.0))
+        else {
+            panic!("pixels")
+        };
+        assert_eq!(back.y, px(-800.0));
+    }
+
+    #[test]
+    fn a_smooth_notch_eases_out_in_about_135_ms_and_ends_with_all_of_it_scrolled() {
+        use super::{SMOOTH_DONE, smooth_slice};
+        use gpui::Point;
+
+        let mut remaining = Point { x: 0.0, y: 3.0 };
+        let (mut scrolled, mut frames) = (0.0, 0);
+        loop {
+            let (step, done) = smooth_slice(remaining, 1.0 / 120.0);
+            scrolled += step.y;
+            remaining.y -= step.y;
+            frames += 1;
+            if done {
+                break;
+            }
+            assert!(frames < 120, "it ends");
+        }
+        assert!((scrolled - 3.0).abs() < 1e-4, "{scrolled}");
+        // 120 frames a second: well under 135 ms + the last tenth of a line.
+        assert!(frames < 24, "{frames} frames");
+        assert!(remaining.y.abs() < SMOOTH_DONE || remaining.y.abs() < 1e-4);
     }
 
     #[test]

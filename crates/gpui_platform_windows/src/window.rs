@@ -210,7 +210,22 @@ struct WindowsWindowState {
     /// This window's finger, and the scroll that runs out after a swipe (see `touch_pan`).
     touch_pan: RefCell<crate::touch_pan::Pan>,
     touch_fling: RefCell<Option<TouchFling>>,
+    /// A wheel scroll still being played out over the next frames (see `smooth_step`).
+    smooth_scroll: RefCell<Option<Smooth>>,
 }
+
+/// A wheel scroll still being played out over the next frames.
+struct Smooth {
+    /// Lines left to scroll.
+    remaining: Point<f32>,
+    position: Point<Pixels>,
+    modifiers: Modifiers,
+    last: std::time::Instant,
+}
+
+/// Whether whole wheel notches are eased out over the next frames instead of applied at once: the
+/// application's "smooth scrolling" setting.
+pub static SMOOTH_SCROLL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// A swipe's scroll running out: where the finger came down, and when the last step was made.
 struct TouchFling {
@@ -301,6 +316,7 @@ impl WindowsWindowState {
             pending_external_drag: RefCell::new(None),
             touch_pan: RefCell::default(),
             touch_fling: RefCell::new(None),
+            smooth_scroll: RefCell::new(None),
         })
     }
 

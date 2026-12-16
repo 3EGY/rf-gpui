@@ -22,6 +22,7 @@ mod window;
 mod wrapper;
 
 pub use platform::WindowsPlatform;
+pub use window::SMOOTH_SCROLL;
 
 // `cfg(test)` here doesn't build `gpui_renderer_d3d11`'s headless renderer; only its features do.
 #[cfg(all(feature = "d3d11", feature = "headless-renderer"))]
