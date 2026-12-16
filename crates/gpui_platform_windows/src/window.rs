@@ -1660,7 +1660,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         // with "file not found" before. A drag whose paths do not change (File Explorer) is
         // untouched. A drag of virtual files is written now: its files get their real paths here.
         // SAFETY: `idata_obj` is the drop's live data object, on the drop target's own thread.
-        if let Some(fresh) = unsafe { read_drag_paths(idata_obj, true) } {
+        let fresh = unsafe { read_drag_paths(idata_obj, true) };
+        // The application may keep files the source takes away once the drag is over: it gives the
+        // paths to go on with (see `dnd_hint::set_drop_keeper`).
+        let fresh =
+            fresh.map(|paths| SmallVec::from_vec(crate::dnd_hint::keep_dropped(paths.into_vec())));
+        if let Some(fresh) = fresh {
             if *self.1.borrow() != fresh {
                 *self.1.borrow_mut() = fresh.clone();
                 self.handle_drag_drop(PlatformInput::FileDrop(FileDropEvent::Exited));

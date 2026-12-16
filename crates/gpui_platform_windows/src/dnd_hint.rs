@@ -118,6 +118,28 @@ pub(crate) fn read_virtual(
         .filter(|paths| !paths.is_empty())
 }
 
+/// Gives the paths a drop carries to the application at the drop, before its handlers run, so that
+/// it can keep files the source will take away again (rustyfiles issue 590: a PDF editor drags
+/// pages as files it makes in `%TEMP%` and removes once the drag is over, but the copy of the
+/// dropped files runs after the drop has returned: "the system cannot find the file specified").
+/// The keeper returns the paths the drop is to go on with (the same ones, or copies it made). It
+/// is called inside `IDropTarget::Drop`, while the source is still waiting for the drop to end.
+pub type DropKeeper = fn(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf>;
+
+static KEEPER: std::sync::OnceLock<DropKeeper> = std::sync::OnceLock::new();
+
+/// Registers the keeper of dropped paths (once; a second call is ignored).
+pub fn set_drop_keeper(keeper: DropKeeper) {
+    let _ = KEEPER.set(keeper);
+}
+
+pub(crate) fn keep_dropped(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    match KEEPER.get() {
+        Some(keeper) => keeper(paths),
+        None => paths,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +166,37 @@ mod tests {
         assert_eq!(pick(COPY, MOVE).0, MOVE);
         assert_eq!(pick(LINK, COPY | MOVE).0, COPY);
         assert_eq!(pick(MOVE, 0).0, NONE);
+    }
+
+    // The keeper and the reader are set once for the process, so one test sets both.
+    #[test]
+    fn the_applications_keeper_and_reader_are_asked() {
+        use std::path::PathBuf;
+        let paths = vec![PathBuf::from("a"), PathBuf::from("b")];
+        assert_eq!(keep_dropped(paths.clone()), paths);
+        assert_eq!(read_virtual(std::ptr::null_mut(), false), None);
+
+        set_drop_keeper(|mut paths| {
+            paths.reverse();
+            paths
+        });
+        set_virtual_reader(|_, fetch| {
+            Some(if fetch {
+                vec![PathBuf::from("c")]
+            } else {
+                vec![]
+            })
+        });
+        assert_eq!(
+            keep_dropped(paths),
+            vec![PathBuf::from("b"), PathBuf::from("a")]
+        );
+        // A reader that finds nothing is the same as no reader: the drag is refused.
+        assert_eq!(read_virtual(std::ptr::null_mut(), false), None);
+        assert_eq!(
+            read_virtual(std::ptr::null_mut(), true),
+            Some(vec![PathBuf::from("c")])
+        );
     }
 
     #[test]
