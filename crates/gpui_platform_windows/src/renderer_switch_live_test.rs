@@ -143,3 +143,71 @@ fn a_window_moves_between_the_card_and_the_cpu_and_keeps_drawing() -> anyhow::Re
     });
     report.take().context("the test did not finish")?
 }
+
+/// The fast start: the first window is made on WARP while the card's devices are being made, and
+/// moves to the card by itself.
+#[test]
+fn the_fast_start_draws_on_warp_first_and_moves_to_the_card() -> anyhow::Result<()> {
+    let _desktop = WindowsPlatform::lock_desktop_for_test();
+    // SAFETY: The desktop lock keeps the other tests that start a graphics session from reading the
+    // variable meanwhile; the first devices are started when the platform is created.
+    unsafe { std::env::set_var("GPUI_FAST_START", "1") };
+    let moved_before = hybrid::windows_moved();
+    let switches_before = hybrid::switch_count();
+    let platform = WindowsPlatform::new(false);
+    // SAFETY: As above.
+    unsafe { std::env::remove_var("GPUI_FAST_START") };
+    let platform = Rc::new(platform?);
+    let report = Rc::new(RefCell::new(None));
+
+    Application::with_platform(platform).run({
+        let report = report.clone();
+        move |cx| {
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(240.), px(160.)),
+                    cx,
+                ))),
+                focus: false,
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let window = cx.open_window(options, |_, cx| cx.new(|_| Content(0)));
+            cx.spawn(async move |cx| {
+                let outcome = async {
+                    let _window = window.await.context("the window did not open")?;
+                    until(cx, Duration::from_secs(10), || {
+                        PAINTS.load(Ordering::Relaxed) > 3
+                    })
+                    .await
+                    .context("the window drew no frames")?;
+                    // (a machine with no graphics adapter stays on WARP: nothing to move to)
+                    if hybrid::gpu_device_ms().is_some() {
+                        until(cx, Duration::from_secs(5), || {
+                            hybrid::windows_moved() > moved_before
+                        })
+                        .await
+                        .context("the window did not move to the card")?;
+                        ensure!(hybrid::current_backend_label() == "GPU");
+                        ensure!(hybrid::switch_count() == switches_before + 1);
+                    }
+                    let paints = PAINTS.load(Ordering::Relaxed);
+                    until(cx, Duration::from_secs(3), || {
+                        PAINTS.load(Ordering::Relaxed) > paints + 10
+                    })
+                    .await
+                    .context("the window drew no frames after the move")?;
+                    anyhow::Ok(())
+                }
+                .await;
+                *report.borrow_mut() = Some(outcome);
+                // SAFETY: This is the test's own UI thread.
+                unsafe { PostQuitMessage(0) };
+            })
+            .detach();
+        }
+    });
+    report.take().context("the test did not finish")?
+}

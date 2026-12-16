@@ -85,6 +85,8 @@ static MODE: AtomicU8 = AtomicU8::new(RendererMode::Auto as u8);
 static AUTO_SOFTWARE: AtomicBool = AtomicBool::new(false);
 static AUTO_POLICY: AtomicBool = AtomicBool::new(false);
 static MONITOR_RUNNING: AtomicBool = AtomicBool::new(false);
+/// The word of the application on the fast start: 0 none, 1 on, 2 off.
+static FAST_START_HINT: AtomicU8 = AtomicU8::new(0);
 /// No hardware device could be made on this machine: nothing is asked of the card any more.
 static HARDWARE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static SWITCHES: AtomicU32 = AtomicU32::new(0);
@@ -177,6 +179,28 @@ pub fn current_backend_label() -> &'static str {
         2 => "CPU",
         _ => "?",
     }
+}
+
+/// Asks for the fast start, before the platform is created: the first frames are drawn by WARP while
+/// the card's device is made on a helper thread, and the interface moves to the card as soon as it
+/// exists. For a program that knows its machine: it pays where the card's device is slow to make
+/// (`gpu_device_ms`), and costs CPU time where it is not. `GPUI_FAST_START=1|0` overrides.
+pub fn set_fast_start(on: bool) {
+    FAST_START_HINT.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// Whether the first devices are WARP's with the card's made beside them.
+pub(crate) fn fast_start_wanted() -> bool {
+    let asked = match std::env::var("GPUI_FAST_START")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("1") => true,
+        Some("0") => false,
+        _ => FAST_START_HINT.load(Ordering::Relaxed) == 1,
+    };
+    asked && mode() == RendererMode::Auto && !wanted_software()
 }
 
 /// Asks for the automatic policy of `Auto` mode (off until asked): the interface moves to WARP while

@@ -341,6 +341,7 @@ fn get_warp_adapter(
             debug_layer_available,
         ) {
             Ok(device) => {
+                crate::start_trace::mark("WARP device made");
                 log::info!("Using the WARP software rasterizer (the DXGI WARP adapter)");
                 return Ok((adapter, device, context.unwrap(), feature_level));
             }

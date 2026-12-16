@@ -505,6 +505,7 @@ impl D3D11Renderer {
                 return self.handle_device_lost(directx_devices);
             }
         };
+        crate::start_trace::mark("move: swap chain and pipelines made");
         // The glyphs and images of the old device are not on the new one: its atlas starts empty
         // and the forced frame that follows fills it again.
         self.atlas
@@ -563,6 +564,9 @@ impl D3D11Renderer {
             return Ok(());
         }
         crate::start_trace::mark_once("first frame draw begins");
+        if self.commit_pending {
+            crate::start_trace::mark("move: first frame draw begins");
+        }
         // (the frame times are read only while the policy's monitor runs)
         let started = crate::hybrid::monitor_running().then(std::time::Instant::now);
         self.render(scene, clear_color(background_appearance))?;

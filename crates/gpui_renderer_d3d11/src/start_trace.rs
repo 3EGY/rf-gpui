@@ -1,9 +1,10 @@
 //! Start-up trace marks, for finding what a program waits for before its first frame.
 //!
 //! With the environment variable `GPUI_TRACE_START` set, [`mark`] prints one line to stderr,
-//! `gpui start: <step> at <ms> ms`, the milliseconds counted from the creation of the process (so
-//! the time before `main` and the loader are in it). Without the variable a mark is one atomic
-//! read and nothing else.
+//! `gpui start: <step> at <ms> ms (cpu <ms> ms, <n> Mcycles)`: the milliseconds counted from the creation of the
+//! process (so the time before `main` and the loader are in it), then the CPU time the process has
+//! used so far, all its threads together, also in millions of cycles. Without the variable a mark is one atomic read and
+//! nothing else.
 
 use std::sync::{
     Mutex,
@@ -45,7 +46,9 @@ fn ticks(time: FILETIME) -> u64 {
     (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
 }
 
-fn since_process_start_ms() -> f64 {
+/// Milliseconds since the process was created, and the CPU time the process has used (all its
+/// threads) in milliseconds.
+fn clocks_ms() -> (f64, f64, f64) {
     let (mut created, mut exited, mut kernel, mut user) = (
         FILETIME::default(),
         FILETIME::default(),
@@ -62,18 +65,31 @@ fn since_process_start_ms() -> f64 {
         )
     };
     if known.is_err() {
-        return -1.0;
+        return (-1.0, -1.0, -1.0);
     }
     let now = unsafe { GetSystemTimePreciseAsFileTime() };
     // (FILETIME counts 100 ns)
-    ticks(now).saturating_sub(ticks(created)) as f64 / 10_000.0
+    // (the CPU time above counts in clock ticks of 15.6 ms; the cycles are exact)
+    let mut cycles = 0u64;
+    unsafe {
+        _ = windows::Win32::System::WindowsProgramming::QueryProcessCycleTime(
+            GetCurrentProcess(),
+            &mut cycles,
+        );
+    }
+    (
+        ticks(now).saturating_sub(ticks(created)) as f64 / 10_000.0,
+        (ticks(kernel) + ticks(user)) as f64 / 10_000.0,
+        cycles as f64 / 1e6,
+    )
 }
 
 /// Prints `gpui start: <step> at <ms> ms` when `GPUI_TRACE_START` is set.
 #[inline]
 pub fn mark(step: &'static str) {
     if enabled() {
-        eprintln!("gpui start: {step} at {:.1} ms", since_process_start_ms());
+        let (wall, cpu, mcycles) = clocks_ms();
+        eprintln!("gpui start: {step} at {wall:.1} ms (cpu {cpu:.0} ms, {mcycles:.0} Mcycles)");
     }
 }
 

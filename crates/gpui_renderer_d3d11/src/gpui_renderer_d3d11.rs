@@ -46,38 +46,68 @@ pub struct FontRenderingParams {
 /// card's device, so the two used to add up). The hand-off waits for the thread, so nothing can
 /// draw before the device exists, and the thread only makes devices: it waits for nothing the
 /// starting thread holds.
-pub struct EarlyDevices(std::thread::JoinHandle<Result<DirectXDevices>>);
+pub struct EarlyDevices {
+    first: JoinHandle<Result<DirectXDevices>>,
+    /// With the fast start (`hybrid::set_fast_start`): the card's devices, made beside the WARP
+    /// ones in `first`.
+    hardware: Option<JoinHandle<Result<DirectXDevices>>>,
+}
 
 impl EarlyDevices {
     /// Starts making the devices. `None` when the thread cannot be started: the devices are then
     /// made where they are asked for, as without this.
     pub fn start() -> Option<Self> {
-        std::thread::Builder::new()
+        let fast = hybrid::fast_start_wanted();
+        let first = std::thread::Builder::new()
             .name("gpui-devices".into())
-            .spawn(|| {
+            .spawn(move || {
                 start_trace::mark("device thread begins");
-                DirectXDevices::new()
+                if fast {
+                    // The first frames are drawn by WARP, which is ready in a few milliseconds.
+                    DirectXDevices::create(true)
+                } else {
+                    DirectXDevices::new()
+                }
             })
-            .ok()
-            .map(Self)
+            .ok()?;
+        let hardware = fast
+            .then(|| {
+                std::thread::Builder::new()
+                    .name("gpui-devices-card".into())
+                    .spawn(|| {
+                        start_trace::mark("card device thread begins");
+                        let devices = DirectXDevices::create(false);
+                        start_trace::mark("card device thread ends");
+                        // (the frame thread may be parked: it moves the windows now)
+                        hybrid::notify();
+                        devices
+                    })
+                    .ok()
+            })
+            .flatten();
+        Some(Self { first, hardware })
     }
 
-    fn finish(self) -> Result<DirectXDevices> {
+    /// The first devices, and the card's when they are still to come (the interface is to move to
+    /// them).
+    fn finish(self) -> Result<(DirectXDevices, Option<JoinHandle<Result<DirectXDevices>>>)> {
         start_trace::mark("devices join begins");
-        let joined = self.0.join();
+        let joined = self.first.join();
         start_trace::mark("devices taken over");
         match joined {
             // (a request for software rendering that came after the thread started)
-            Ok(Ok(devices)) if devices.software || !software_rendering_requested() => Ok(devices),
-            Ok(Ok(_)) => DirectXDevices::new(),
+            Ok(Ok(devices)) if devices.software || !software_rendering_requested() => {
+                Ok((devices, self.hardware))
+            }
+            Ok(Ok(_)) => Ok((DirectXDevices::new()?, None)),
             // Failed, or panicked, on the helper thread: once more here, as without the helper.
             Ok(Err(err)) => {
                 log::warn!("the early DirectX devices failed ({err:#}); trying again");
-                DirectXDevices::new()
+                Ok((DirectXDevices::new()?, None))
             }
             Err(_) => {
                 log::warn!("the early DirectX devices panicked; trying again");
-                DirectXDevices::new()
+                Ok((DirectXDevices::new()?, None))
             }
         }
     }
@@ -88,6 +118,9 @@ impl EarlyDevices {
 struct DeviceSlot {
     devices: OnceLock<DirectXDevices>,
     early: Mutex<Option<EarlyDevices>>,
+    /// The card's devices, still being made while WARP's are in use (the fast start). The frame
+    /// thread takes them once and moves the windows when they are made.
+    upgrade: Mutex<Option<JoinHandle<Result<DirectXDevices>>>>,
 }
 
 impl DeviceSlot {
@@ -96,6 +129,7 @@ impl DeviceSlot {
         Arc::new(Self {
             devices: OnceLock::from(devices),
             early: Mutex::new(None),
+            upgrade: Mutex::new(None),
         })
     }
 
@@ -103,6 +137,7 @@ impl DeviceSlot {
         Arc::new(Self {
             devices: OnceLock::new(),
             early: Mutex::new(Some(early)),
+            upgrade: Mutex::new(None),
         })
     }
 
@@ -120,11 +155,12 @@ impl DeviceSlot {
         if let Some(devices) = self.devices.get() {
             return Ok(devices);
         }
-        let made = match early.take() {
+        let (made, upgrade) = match early.take() {
             Some(early) => early.finish(),
-            None => DirectXDevices::new(),
+            None => DirectXDevices::new().map(|devices| (devices, None)),
         }
         .context("Creating DirectX devices")?;
+        *self.upgrade.lock() = upgrade;
         made.note_in_use();
         Ok(self.devices.get_or_init(|| made))
     }
@@ -308,6 +344,18 @@ impl D3D11Session {
         retry_at: &mut Option<Instant>,
     ) -> Option<DirectXDevices> {
         let wanted = hybrid::wanted_software();
+        if moving.is_none() {
+            // (the fast start: the card's devices were started with the first ones)
+            *moving = self
+                .devices
+                .upgrade
+                .lock()
+                .take()
+                .map(|thread| DevicesBeingMade {
+                    thread,
+                    software: false,
+                });
+        }
         if moving.is_none() && wanted != software_in_use {
             if retry_at.is_some_and(|at| Instant::now() < at) {
                 return None;
