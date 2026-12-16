@@ -139,6 +139,8 @@ pub(crate) mod probe {
     pub(crate) static PAINTS: AtomicU64 = AtomicU64::new(0);
     /// Frames handed to the renderer to present.
     pub(crate) static PRESENTS: AtomicU64 = AtomicU64::new(0);
+    /// Times the platform installed replacement devices after a lost one.
+    pub(crate) static RECOVERIES: AtomicU64 = AtomicU64::new(0);
 }
 
 #[cfg(test)]

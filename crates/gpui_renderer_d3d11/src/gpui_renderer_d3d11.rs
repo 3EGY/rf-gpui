@@ -136,11 +136,26 @@ impl D3D11Session {
         on_recovered: impl Fn(&D3D11Session) + Send + 'static,
     ) -> impl FnMut() -> Result<()> + Send + 'static {
         let mut graphics = self.clone();
+        // A test's way to run the recovery without losing a device: every so many milliseconds
+        // (`GPUI_TEST_DEVICE_LOST_MS`). The clock is not read when the variable is not set.
+        let test_lost_every = std::env::var("GPUI_TEST_DEVICE_LOST_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(Duration::from_millis);
+        let mut test_lost_at = std::time::Instant::now();
         move || {
             let device_lost = unsafe { graphics.devices.device.GetDeviceRemovedReason() };
+            let invalidated = graphics.invalidate_devices.swap(false, Ordering::Acquire);
+            let test_lost = test_lost_every.is_some_and(|every| {
+                let due = test_lost_at.elapsed() >= every;
+                if due {
+                    test_lost_at = std::time::Instant::now();
+                }
+                due
+            });
             if let Err(error) = device_lost {
                 log::error!("DirectX device lost detected: {error:?}");
-            } else if !graphics.invalidate_devices.swap(false, Ordering::Acquire) {
+            } else if !(invalidated || test_lost) {
                 return Ok(());
             }
 

@@ -380,6 +380,8 @@ impl WindowsPlatform {
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
         let device_monitor = graphics.device_monitor(move |recovered| {
+            #[cfg(test)]
+            crate::demand::probe::RECOVERIES.fetch_add(1, Ordering::Relaxed);
             // The UI thread must finish installing this borrowed snapshot before the
             // monitor resumes. Posting the pointer instead would outlive the borrow.
             unsafe {

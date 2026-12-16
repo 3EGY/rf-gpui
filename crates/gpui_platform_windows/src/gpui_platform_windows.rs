@@ -6,6 +6,8 @@ mod demand;
 #[cfg(test)]
 mod demand_live_test;
 mod destination_list;
+#[cfg(test)]
+mod device_lost_live_test;
 mod dialog;
 mod direct_write;
 mod dispatcher;
