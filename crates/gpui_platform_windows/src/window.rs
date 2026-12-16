@@ -3816,6 +3816,45 @@ mod tests {
     }
 
     #[test]
+    fn acrylic_is_the_system_backdrop_and_leaving_it_clears_it() -> anyhow::Result<()> {
+        use gpui::WindowBackgroundAppearance::{Blurred, MicaBackdrop, Opaque};
+        use windows::Win32::Graphics::Dwm::{
+            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
+            DWMWA_SYSTEMBACKDROP_TYPE, DwmGetWindowAttribute,
+        };
+
+        if crate::util::windows_build_number() < 22621 {
+            return Ok(());
+        }
+        let seen = with_custom_title_bar(|window, hwnd, _, _| {
+            let backdrop = || -> windows::core::Result<_> {
+                let mut value = DWM_SYSTEMBACKDROP_TYPE::default();
+                // SAFETY: The live window's backdrop attribute writes one DWM_SYSTEMBACKDROP_TYPE.
+                unsafe {
+                    DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_SYSTEMBACKDROP_TYPE,
+                        (&raw mut value).cast(),
+                        std::mem::size_of_val(&value) as u32,
+                    )?;
+                }
+                Ok(value)
+            };
+            window.set_background_appearance(Blurred);
+            let acrylic = backdrop();
+            window.set_background_appearance(MicaBackdrop);
+            let mica = backdrop();
+            window.set_background_appearance(Blurred);
+            window.set_background_appearance(Opaque);
+            (acrylic, mica, backdrop())
+        })?;
+        assert_eq!(seen.0?, DWMSBT_TRANSIENTWINDOW);
+        assert_eq!(seen.1?, DWMSBT_MAINWINDOW);
+        assert_eq!(seen.2?, DWMSBT_NONE);
+        Ok(())
+    }
+
+    #[test]
     fn failed_backdrop_clear_keeps_mica_for_retry() {
         use gpui::WindowBackgroundAppearance::{MicaBackdrop, Transparent};
         use windows::Win32::Foundation::HWND;
