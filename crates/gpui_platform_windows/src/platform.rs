@@ -443,7 +443,7 @@ impl WindowsPlatform {
                             break;
                         }
                         if let Err(err) = device_monitor() {
-                            panic!("Device lost: {err}");
+                            panic!("Device lost: {err:#}");
                         }
                         let Some(all_windows) = all_windows.upgrade() else {
                             break;
@@ -466,7 +466,7 @@ impl WindowsPlatform {
                         break;
                     }
                     if let Err(err) = device_monitor() {
-                        panic!("Device lost: {err}");
+                        panic!("Device lost: {err:#}");
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
