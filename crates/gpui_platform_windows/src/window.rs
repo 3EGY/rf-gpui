@@ -2875,6 +2875,72 @@ mod tests {
     }
 
     #[test]
+    fn a_size_sent_during_the_launch_callback_is_kept_and_told_after_it() -> anyhow::Result<()> {
+        use gpui::{AppContext, Application, Empty, WindowBounds, WindowOptions};
+        use std::{rc::Rc, time::Duration};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PostQuitMessage, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        let _desktop = crate::WindowsPlatform::lock_desktop_for_test();
+        let told = Rc::new(Cell::new(None));
+        // The real message loop: `for_window_tests` takes the task guard away on purpose.
+        Application::with_platform(Rc::new(crate::WindowsPlatform::new(false)?)).run({
+            let told = told.clone();
+            move |cx| {
+                cx.set_quit_mode(gpui::QuitMode::Explicit);
+                let bounds = Bounds::centered(None, size(px(400.), px(300.)), cx);
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    show: false,
+                    ..Default::default()
+                };
+                let window = cx
+                    .open_window_sync(options, |_, cx| cx.new(|_| Empty))
+                    .unwrap();
+                let hwnd = window
+                    .update(cx, |_, window, _| window_hwnd(window))
+                    .unwrap();
+                // Windows sends `WM_SIZE` to the window at once, while the app is held by this
+                // callback: the window procedure cannot hand it to the app.
+                // SAFETY: the window is live and on this thread.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        700,
+                        500,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap();
+                }
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    told.set(Some(cx.update(|cx| {
+                        window
+                            .update(cx, |_, window, _| window.viewport_size())
+                            .unwrap()
+                    })));
+                    // SAFETY: this is the test's own UI thread.
+                    unsafe { PostQuitMessage(0) };
+                })
+                .detach();
+            }
+        });
+        let told = told.take().context("the app never ran")?;
+        // The client area of a window 700 x 500 with a frame is a little smaller.
+        anyhow::ensure!(
+            f32::from(told.width) > 600.0 && f32::from(told.height) > 400.0,
+            "the app was never told the size: {told:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_window_closed_with_a_drag_over_it_tells_the_helper_the_drag_left() -> anyhow::Result<()> {
         use gpui::WindowBounds;
         use std::rc::Rc;

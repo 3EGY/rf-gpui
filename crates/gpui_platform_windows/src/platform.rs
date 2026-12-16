@@ -572,7 +572,14 @@ impl Platform for WindowsPlatform {
             self.connect_initially();
         }
         start_mark("launch callback begins");
-        on_finish_launching();
+        {
+            // The core holds the app for the whole callback, like a task: a size, a place, a
+            // key or a click that Windows sends to a window meanwhile (while the first window is
+            // made and placed) is kept and told when the callback has returned, not lost
+            // (see `reentry`).
+            let _in_task = crate::reentry::TaskGuard::enter();
+            on_finish_launching();
+        }
         start_mark("launch callback returns");
 
         while self.inner.dispatch_next_message() {}
