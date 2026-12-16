@@ -135,6 +135,39 @@ pub struct D3D11Renderer {
     /// Frames drawn on the current devices, and the size of the last of them.
     frames_drawn: u32,
     drawn_size: (u32, u32),
+
+    /// Must stay the last field: it flushes the shared device context after everything above has
+    /// been released, see [`FlushAfterRelease`].
+    flush_after_release: FlushAfterRelease,
+}
+
+/// Direct3D 11 destroys released objects lazily: the driver frees a closed window's swap chain,
+/// buffers and views at the next `Flush` or `Present` of the shared device context, and the last
+/// shaders, buffers and views the window bound keep a reference of their own. With every other
+/// window hidden or idle (a tray program) nothing flushes, so the memory of the window stayed
+/// until another window drew. The renderer's `Drop` hands the context to this guard, which is
+/// the last field and so is dropped after all the renderer's resources.
+struct FlushAfterRelease(Option<ID3D11DeviceContext>);
+
+impl Drop for FlushAfterRelease {
+    fn drop(&mut self) {
+        let Some(context) = self.0.take() else {
+            return;
+        };
+        // Not `ClearState`: the rasterizer state is set once per device and the windows that are
+        // still open rely on it. They bind what they draw with at every frame.
+        // SAFETY: the renderer is dropped on the thread that draws, as the other windows' frames.
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.VSSetShaderResources(0, Some(&[None, None, None, None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            context.VSSetConstantBuffers(0, Some(&[None, None]));
+            context.PSSetConstantBuffers(0, Some(&[None]));
+            context.VSSetShader(None, None);
+            context.PSSetShader(None, None);
+            context.Flush();
+        }
+    }
 }
 
 /// What the fast start does about the frames between the first and the move to the card. WARP
@@ -314,6 +347,7 @@ impl D3D11Renderer {
             hold: None,
             frames_drawn: 0,
             drawn_size: (0, 0),
+            flush_after_release: FlushAfterRelease(None),
         })
     }
 
@@ -1696,6 +1730,10 @@ impl OpaqueQuadPipeline {
 
 impl Drop for D3D11Renderer {
     fn drop(&mut self) {
+        self.flush_after_release.0 = self
+            .devices
+            .as_ref()
+            .map(|devices| devices.device_context.clone());
         #[cfg(debug_assertions)]
         if let Some(devices) = &self.devices {
             report_live_objects(&devices.device).ok();
@@ -2337,6 +2375,34 @@ mod frame_hold_tests {
                 is_bgr: false,
             },
         )
+    }
+
+    #[test]
+    fn a_dropped_renderer_leaves_nothing_bound_on_the_shared_context() -> Result<()> {
+        let renderer = renderer()?;
+        let context = renderer.devices.as_ref().unwrap().device_context.clone();
+        // What a window binds for its frame: the global buffers and the render target.
+        renderer.pre_draw(&[0.0; 4], 1.0)?;
+        let mut buffers = [None];
+        let mut target = [None];
+        unsafe {
+            context.VSGetConstantBuffers(0, Some(&mut buffers));
+            context.OMGetRenderTargets(Some(&mut target), None);
+        }
+        assert!(buffers[0].is_some() && target[0].is_some());
+
+        drop(renderer);
+        let mut buffers = [None];
+        let mut target = [None];
+        unsafe {
+            context.VSGetConstantBuffers(0, Some(&mut buffers));
+            context.OMGetRenderTargets(Some(&mut target), None);
+        }
+        assert!(
+            buffers[0].is_none() && target[0].is_none(),
+            "the closed window's objects are still bound on the context the other windows use"
+        );
+        Ok(())
     }
 
     #[test]
