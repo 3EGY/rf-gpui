@@ -736,6 +736,13 @@ impl WindowsWindowInner {
         let Some(show) = self.state.pending_show.take() else {
             return;
         };
+        self.present_first_frame();
+        self.show_now(show);
+    }
+
+    /// Draws and presents the window's frame while it is still hidden, so that it is shown with
+    /// its content.
+    fn present_first_frame(&self) {
         if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
             request_frame(RequestFrameOptions {
                 require_presentation: true,
@@ -743,6 +750,10 @@ impl WindowsWindowInner {
             });
             self.state.callbacks.request_frame.set(Some(request_frame));
         }
+    }
+
+    fn show_now(&self, show: SHOW_WINDOW_CMD) {
+        crate::graphics::start_mark_once("first window shown");
         unsafe {
             let _ = ShowWindow(self.hwnd, show);
         }
@@ -1012,7 +1023,21 @@ impl WindowResources {
         };
         this.state.pending_show.set(Some(show));
 
-        if params.show {
+        if params.show && show_at_creation() {
+            // As the first fork did, for a comparison: the window is shown now, with whatever
+            // backdrop it has, and its first frame follows once the caller has returned.
+            if let Some(show) = this.state.pending_show.take() {
+                this.show_now(show);
+            }
+            let window = this.clone();
+            self.executor
+                .spawn(async move {
+                    if !window.destroyed.get() {
+                        window.present_first_frame();
+                    }
+                })
+                .detach();
+        } else if params.show {
             // Presenting the first frame and `ShowWindow` both need `App` to be
             // free, so show the window once the caller has returned.
             let window = this.clone();
@@ -1023,6 +1048,14 @@ impl WindowResources {
 
         Ok(Box::new(WindowsWindow { inner: this }))
     }
+}
+
+/// `GPUI_SHOW_AT_CREATION=1`: a window is shown as soon as it is made, before its first frame is
+/// presented, as the first fork did. Read once; off by default (the window is shown with its first
+/// frame, so it never appears empty).
+fn show_at_creation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GPUI_SHOW_AT_CREATION").is_some_and(|value| value == "1"))
 }
 
 impl rwh::HasWindowHandle for WindowsWindow {
@@ -1302,6 +1335,7 @@ impl PlatformWindow for WindowsWindow {
             next,
         )
         .log_err();
+        crate::graphics::start_mark_once("backdrop applied");
     }
 
     fn minimize(&self) {
