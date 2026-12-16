@@ -2407,11 +2407,14 @@ fn system_backdrop(
     match next {
         MicaBackdrop => Some(DWMSBT_MAINWINDOW),
         MicaAltBackdrop => Some(DWMSBT_TABBEDWINDOW),
+        // The system's Acrylic, the material of its flyouts and context menus. The legacy
+        // accent blur is only the fallback below build 22621.
+        Blurred => Some(DWMSBT_TRANSIENTWINDOW),
         // The accent policy doesn't clear a system backdrop. Leave DWM's default
-        // alone until the window has used Mica.
-        Opaque | Transparent | Blurred => match previous {
-            MicaBackdrop | MicaAltBackdrop => Some(DWMSBT_NONE),
-            Opaque | Transparent | Blurred => None,
+        // alone until the window has used one.
+        Opaque | Transparent => match previous {
+            MicaBackdrop | MicaAltBackdrop | Blurred => Some(DWMSBT_NONE),
+            Opaque | Transparent => None,
         },
     }
 }
@@ -2438,10 +2441,35 @@ fn apply_background_appearance(
         }
     }
 
+    if build_number >= 22621 {
+        // Acrylic has small rounded corners, like the system's own flyouts; any other material
+        // goes back to the window's default.
+        let corners = if next == Blurred {
+            DWMWCP_ROUNDSMALL
+        } else if current.get() == Blurred {
+            DWMWCP_DEFAULT
+        } else {
+            DWM_WINDOW_CORNER_PREFERENCE(-1)
+        };
+        if corners.0 >= 0 {
+            // SAFETY: DWM reads one DWM_WINDOW_CORNER_PREFERENCE for the duration of the call.
+            unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&raw const corners).cast(),
+                    std::mem::size_of_val(&corners) as u32,
+                )
+                .log_err();
+            }
+        }
+    }
+
     current.set(next);
     match next {
         Opaque => set_window_composition_attribute(hwnd, build_number, None, 0),
         Transparent => set_window_composition_attribute(hwnd, build_number, None, 2),
+        Blurred if build_number >= 22621 => {}
         Blurred => set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4),
         MicaBackdrop | MicaAltBackdrop => {}
     }
@@ -3802,11 +3830,17 @@ mod tests {
     #[test]
     fn test_system_backdrop_transitions() {
         use gpui::WindowBackgroundAppearance::*;
-        use windows::Win32::Graphics::Dwm::{DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW};
+        use windows::Win32::Graphics::Dwm::{
+            DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW,
+        };
 
-        let ordinary = [Opaque, Transparent, Blurred];
-        let mica = [MicaBackdrop, MicaAltBackdrop];
+        let ordinary = [Opaque, Transparent];
+        let mica = [MicaBackdrop, MicaAltBackdrop, Blurred];
         for previous in ordinary.into_iter().chain(mica) {
+            assert_eq!(
+                system_backdrop(previous, Blurred),
+                Some(DWMSBT_TRANSIENTWINDOW)
+            );
             assert_eq!(
                 system_backdrop(previous, MicaBackdrop),
                 Some(DWMSBT_MAINWINDOW)
