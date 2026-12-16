@@ -579,8 +579,15 @@ impl WindowsWindowInner {
         if placement.rcNormalPosition != rect {
             placement.rcNormalPosition = rect;
             placement.showCmd = SW_HIDE.0 as u32;
+            // The frame is in the target display's own pixels: a DPI change this placement
+            // causes keeps it, instead of taking Windows' suggested rectangle, which is scaled
+            // from the monitor the window was made on (a menu opened on a 100 % monitor beside a
+            // 150 % primary came out at 2/3 of its size, rustyfiles issue 191).
+            self.state.pending_dpi_change_frame.set(Some(frame));
             // SAFETY: This placement belongs to the still-hidden window being created.
-            if let Err(error) = unsafe { SetWindowPlacement(self.hwnd, &placement) } {
+            let placed = unsafe { SetWindowPlacement(self.hwnd, &placement) };
+            self.state.pending_dpi_change_frame.set(None);
+            if let Err(error) = placed {
                 self.state.border_offset.set_top(previous_top);
                 return Err(error.into());
             }
@@ -791,9 +798,12 @@ impl WindowResources {
         }
 
         let hinstance = get_module_handle();
+        // With no display given, the one the bounds are on: a menu or popup opened at a point on
+        // a second monitor went to the primary one, at its default place and size.
         let target = params
             .display_id
             .and_then(WindowsDisplay::new)
+            .or_else(|| WindowsDisplay::for_bounds(params.window_bounds.get_bounds()))
             .or_else(WindowsDisplay::primary_monitor)
             .context("failed to find any monitor")?;
         let appearance = system_appearance().unwrap_or_default();
@@ -3177,6 +3187,34 @@ mod tests {
     }
 
     #[test]
+    fn windowed_bounds_without_a_display_open_on_the_monitor_they_are_on() -> anyhow::Result<()> {
+        use super::WindowsDisplay;
+        use gpui::{PlatformDisplay, WindowBounds};
+
+        let Some(primary) = WindowsDisplay::primary_monitor() else {
+            return Ok(());
+        };
+        let Some(other) = WindowsDisplay::displays()
+            .into_iter()
+            .find(|display| display.id() != primary.id())
+        else {
+            eprintln!("Skipping bounds on another monitor: requires two monitors");
+            return Ok(());
+        };
+        let other = WindowsDisplay::new(other.id()).unwrap();
+        let expected = Bounds::new(
+            other.visible_bounds().origin + point(px(200.), px(100.)),
+            size(px(400.), px(300.)),
+        );
+        let frame = inspect_window(WindowBounds::Windowed, None, async move |cx, _, _| {
+            let hwnd = reopen_on(cx, WindowBounds::Windowed(expected), None, None).await;
+            visible_frame(hwnd)
+        })?;
+        assert_eq!(frame, expected.to_device_pixels(other.scale_factor()));
+        Ok(())
+    }
+
+    #[test]
     fn maximized_window_restores_on_its_normal_display() -> anyhow::Result<()> {
         use super::WindowsDisplay;
         use gpui::{PlatformDisplay, WindowBounds};
@@ -3924,6 +3962,15 @@ mod tests {
         (bounds, display): (gpui::WindowBounds, gpui::DisplayId),
         titlebar: Option<gpui::TitlebarOptions>,
     ) -> super::HWND {
+        reopen_on(cx, bounds, Some(display), titlebar).await
+    }
+
+    async fn reopen_on(
+        cx: &mut gpui::AsyncWindowContext,
+        bounds: gpui::WindowBounds,
+        display: Option<gpui::DisplayId>,
+        titlebar: Option<gpui::TitlebarOptions>,
+    ) -> super::HWND {
         use gpui::{AppContext, Empty, WindowOptions};
         cx.update(|window, _| window.remove_window()).unwrap();
         cx.foreground_executor().spawn(async {}).await;
@@ -3931,7 +3978,7 @@ mod tests {
             .open_window(
                 WindowOptions {
                     window_bounds: Some(bounds),
-                    display_id: Some(display),
+                    display_id: display,
                     titlebar,
                     show: false,
                     ..Default::default()

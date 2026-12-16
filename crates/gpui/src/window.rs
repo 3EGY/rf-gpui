@@ -1970,6 +1970,11 @@ impl Window {
             .as_ref()
             .and_then(|titlebar| titlebar.title.clone());
 
+        // Explicit bounds with no display named: the platform finds the display they are on (a menu
+        // or popup opened at a point on a second monitor), where the primary display would put
+        // them at their default place and size.
+        let platform_finds_display = window_bounds.is_some() && display_id.is_none();
+
         // Explicit bounds only make sense on the display they were computed for.
         let active_window = cx
             .active_window()
@@ -2001,7 +2006,11 @@ impl Window {
                 is_minimizable,
                 focus,
                 show,
-                display_id,
+                display_id: if platform_finds_display {
+                    None
+                } else {
+                    display_id
+                },
                 window_min_size,
                 app_id: app_id.clone(),
                 icon,
