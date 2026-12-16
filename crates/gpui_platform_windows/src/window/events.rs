@@ -47,6 +47,33 @@ fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     true
 }
 
+/// `RUSTYFILES_PRETEND_WINDOWS_10=1` gives the Windows 10 behaviour on a later Windows, for a try.
+fn pretend_windows_10() -> bool {
+    static PRETEND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRETEND.get_or_init(|| std::env::var_os("RUSTYFILES_PRETEND_WINDOWS_10").is_some())
+}
+
+/// The resize edge of the band just inside a window's left, right and bottom sides, if `cursor`
+/// (client coordinates, `client` its client rectangle) is in it.
+fn inner_resize_band(cursor: POINT, client: RECT, dpi: u32) -> Option<u32> {
+    let band = (4 * dpi as i32 / USER_DEFAULT_SCREEN_DPI as i32).max(3);
+    let inside = cursor.x >= 0 && cursor.x < client.right && cursor.y >= 0;
+    if !inside {
+        return None;
+    }
+    let left = cursor.x < band;
+    let right = cursor.x >= client.right - band;
+    let bottom = cursor.y >= client.bottom - band && cursor.y < client.bottom;
+    match (left, right, bottom) {
+        (true, _, true) => Some(HTBOTTOMLEFT),
+        (_, true, true) => Some(HTBOTTOMRIGHT),
+        (true, _, _) => Some(HTLEFT),
+        (_, true, _) => Some(HTRIGHT),
+        (_, _, true) => Some(HTBOTTOM),
+        _ => None,
+    }
+}
+
 fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM) -> bool {
     let cmd = (wparam.0 & 0xFFF0) as u32;
     cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize
@@ -1150,10 +1177,34 @@ impl WindowsWindowInner {
         let edge = self.hit_test_caption_resize(handle, screen);
         let is_button = drag_area.is_some_and(|hit| CaptionButton::from_hit(hit as u32).is_some());
         match edge {
-            Some(HTTOP | HTTOPLEFT | HTTOPRIGHT) => edge.map(|hit| hit as _),
-            Some(HTLEFT | HTRIGHT) if !is_button => edge.map(|hit| hit as _),
-            _ => drag_area,
+            Some(HTTOP | HTTOPLEFT | HTTOPRIGHT) => return edge.map(|hit| hit as _),
+            Some(HTLEFT | HTRIGHT) if !is_button => return edge.map(|hit| hit as _),
+            _ => {}
         }
+
+        // On Windows 10 the left, right and bottom edges are also a band just inside the window.
+        // The borders outside it, which `DefWindowProcW` answers, did not resize there (a user,
+        // rustyfiles issue 176: "the resize arrow doesn't appear at all" at the right, left and
+        // bottom edges on Windows 10; the top, which is answered above, did). Windows 11 keeps its
+        // outside borders only, so nothing inside the window (a scroll bar at its edge) is taken
+        // there, and a caption button keeps its corner.
+        if !is_button && (self.resources.windows_build_number < 22000 || pretend_windows_10()) {
+            let mut client = RECT::default();
+            let mut cursor = screen;
+            // SAFETY: The message's HWND is live and the points are writable.
+            if unsafe { GetClientRect(handle, &mut client) }.is_ok()
+                && unsafe { ScreenToClient(handle, &mut cursor) }.as_bool()
+                && let Some(edge) = inner_resize_band(
+                    cursor,
+                    client,
+                    // SAFETY: The window is live.
+                    unsafe { GetDpiForWindow(handle) },
+                )
+            {
+                return Some(edge as isize);
+            }
+        }
+        drag_area
     }
 
     fn handle_theme_changed_msg(&self) -> Option<isize> {
@@ -2005,5 +2056,39 @@ mod tests {
         let uia_root_objid = LPARAM(-25);
         assert_eq!(hidden_titlebar_getobject_result(true, client_objid), None);
         assert_eq!(hidden_titlebar_getobject_result(true, uia_root_objid), None);
+    }
+
+    #[test]
+    fn the_band_inside_a_window_resizes_from_the_left_right_and_bottom() {
+        use super::inner_resize_band;
+        use windows::Win32::{
+            Foundation::{POINT, RECT},
+            UI::WindowsAndMessaging::{HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT},
+        };
+
+        let client = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        let at = |x, y| inner_resize_band(POINT { x, y }, client, 96);
+        assert_eq!(at(2, 300), Some(HTLEFT));
+        assert_eq!(at(797, 300), Some(HTRIGHT));
+        assert_eq!(at(400, 598), Some(HTBOTTOM));
+        assert_eq!(at(2, 598), Some(HTBOTTOMLEFT));
+        assert_eq!(at(797, 598), Some(HTBOTTOMRIGHT));
+        // The middle, the outside, and the row under the client area are not the band.
+        assert_eq!(at(400, 300), None);
+        assert_eq!(at(-1, 300), None);
+        assert_eq!(at(800, 300), None);
+        assert_eq!(at(400, 600), None);
+        // The band is 4 device pixels at 100 % and grows with the scale.
+        assert_eq!(at(4, 300), None);
+        assert_eq!(
+            inner_resize_band(POINT { x: 7, y: 300 }, client, 192),
+            Some(HTLEFT)
+        );
+        assert_eq!(inner_resize_band(POINT { x: 8, y: 300 }, client, 192), None);
     }
 }
