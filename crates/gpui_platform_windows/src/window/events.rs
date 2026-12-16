@@ -2063,12 +2063,18 @@ impl WindowsWindowInner {
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),
         );
+        // The whole callback is timed (scene building, layout, paint, draw and present), so the log
+        // shows stutter from the interface thread's own work too.
+        let frame_start = crate::frame_log::enabled().then(std::time::Instant::now);
         request_frame(RequestFrameOptions {
             require_presentation: false,
             force_render,
             signal_at,
             signal_source,
         });
+        if let Some(start) = frame_start {
+            crate::frame_log::record(start, start.elapsed());
+        }
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);

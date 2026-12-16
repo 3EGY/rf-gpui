@@ -1,7 +1,7 @@
 //! An optional frame-time log for benchmarks. With `GPUI_FRAME_LOG=<path>` every frame a window
 //! draws appends one line, `t_ms<TAB>draw_ms`: the time since the first frame and the time spent
-//! drawing and presenting that frame on the UI thread. The gaps between `t_ms` values show
-//! stutter; `draw_ms` shows what each frame cost. Off (no cost) without the variable.
+//! building, drawing and presenting that frame on the UI thread (the whole frame callback). The
+//! gaps between `t_ms` values show stutter; `draw_ms` shows what each frame cost. Off (no cost) without the variable.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};

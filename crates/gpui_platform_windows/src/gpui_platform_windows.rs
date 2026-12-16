@@ -13,6 +13,7 @@ mod direct_write;
 mod dispatcher;
 mod display;
 pub mod dnd_hint;
+mod frame_log;
 mod graphics;
 mod keyboard;
 mod messages;
