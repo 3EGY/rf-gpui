@@ -58,13 +58,24 @@ impl EarlyDevices {
     /// made where they are asked for, as without this.
     pub fn start() -> Option<Self> {
         let fast = hybrid::fast_start_wanted();
+        if fast {
+            hybrid::note_fast_start_begins();
+        }
+        // The card's thread starts when WARP's device is made (`warp_made`). WHY: creating the
+        // card's device holds something WARP's creation needs too (WARP's device was made 110 ms
+        // late in about a fifth of the starts, right after the card's, which cost the first frame
+        // that much), and which thread got there first was luck.
+        let (warp_made, card_may_begin) = std::sync::mpsc::channel::<()>();
         let first = std::thread::Builder::new()
             .name("gpui-devices".into())
             .spawn(move || {
                 start_trace::mark("device thread begins");
                 if fast {
                     // The first frames are drawn by WARP, which is ready in a few milliseconds.
-                    DirectXDevices::create(true)
+                    let devices = DirectXDevices::create(true);
+                    // (also when it failed: the card's must not wait for ever)
+                    let _ = warp_made.send(());
+                    devices
                 } else {
                     DirectXDevices::new()
                 }
@@ -74,7 +85,9 @@ impl EarlyDevices {
             .then(|| {
                 std::thread::Builder::new()
                     .name("gpui-devices-card".into())
-                    .spawn(|| {
+                    .spawn(move || {
+                        // (a closed channel, the WARP thread gone, is as good as a message)
+                        let _ = card_may_begin.recv();
                         start_trace::mark("card device thread begins");
                         let devices = DirectXDevices::create(false);
                         start_trace::mark("card device thread ends");
@@ -391,6 +404,10 @@ impl D3D11Session {
         if !moving.as_ref().is_some_and(DevicesBeingMade::is_finished) {
             return None;
         }
+        // (the fast start: the first frame is WARP's, however early the card is ready)
+        if software_in_use && hybrid::first_frame_pending() {
+            return None;
+        }
         let made = moving.take()?;
         let software = made.software;
         let devices = match made.thread.join() {
@@ -509,6 +526,37 @@ mod early_devices_tests {
         assert!(look_until_settled(&session, true).is_none());
         // Windows made from now on have nothing to wait for.
         assert!(!session.devices.upgrade_started.load(Ordering::Relaxed));
+        Ok(())
+    }
+
+    #[test]
+    fn the_card_waits_for_the_first_frame_of_the_fast_start() -> Result<()> {
+        let _state = hybrid::TEST_STATE.lock();
+        // (a card that was ready before the window drew anything, the case that made the first
+        // frame the card's in some starts and WARP's in others)
+        hybrid::note_fast_start_begins();
+        let session = session_waiting_for(std::thread::spawn(|| DirectXDevices::create(false)))?;
+        let (mut moving, mut retry_at) = (None, None);
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(2));
+            assert!(
+                session
+                    .planned_move(true, &mut moving, &mut retry_at)
+                    .is_none(),
+                "the card took over before the first frame"
+            );
+        }
+        assert!(
+            moving.is_some(),
+            "the devices made are kept for after the first frame"
+        );
+        hybrid::note_first_frame();
+        // (taken over now; a machine with no card has nothing to take, which also settles it)
+        session.planned_move(true, &mut moving, &mut retry_at);
+        assert!(
+            moving.is_none(),
+            "the devices are not taken after the first frame"
+        );
         Ok(())
     }
 

@@ -653,6 +653,7 @@ impl D3D11Renderer {
         self.render(scene, clear_color(background_appearance))?;
         self.present()?;
         crate::start_trace::mark_once("first frame present returns");
+        crate::hybrid::note_first_frame();
         self.frames_drawn += 1;
         self.drawn_size = size;
         if started.is_some() {

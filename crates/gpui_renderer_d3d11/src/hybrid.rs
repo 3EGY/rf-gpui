@@ -207,6 +207,44 @@ pub(crate) fn fast_start_wanted() -> bool {
     asked && mode() == RendererMode::Auto && !wanted_software()
 }
 
+/// When the fast start's devices began to be made, and whether a window has presented its first frame since.
+static FAST_START_AT_MS: AtomicU64 = AtomicU64::new(0);
+static FIRST_FRAME_PRESENTED: AtomicBool = AtomicBool::new(false);
+
+/// The longest the card's devices are kept from taking over for the first frame to be drawn by WARP.
+const FIRST_FRAME_WAIT: Duration = Duration::from_secs(2);
+
+/// The fast start's devices are being made now.
+pub(crate) fn note_fast_start_begins() {
+    FIRST_FRAME_PRESENTED.store(false, Ordering::Release);
+    FAST_START_AT_MS.store(now_ms() + 1, Ordering::Release);
+}
+
+/// A window presented a frame: if it was the first, the card's devices may take over.
+pub(crate) fn note_first_frame() {
+    if !FIRST_FRAME_PRESENTED.load(Ordering::Acquire)
+        && !FIRST_FRAME_PRESENTED.swap(true, Ordering::Release)
+        && FAST_START_AT_MS.load(Ordering::Acquire) != 0
+    {
+        // (the frame thread may be parked, with the card's devices made long ago)
+        notify();
+    }
+}
+
+/// With the fast start: no window has presented its first frame yet, so the card's devices, made
+/// or not, wait. WHY: the card's device takes 70 to 170 ms to make, about as long as the program
+/// needs to reach its first frame, so it was ready before that frame in some starts and after it in
+/// others; when it came first the window was moved to the card before it had drawn anything (a
+/// swap chain and pipelines made twice before the first frame), and the start looked like one
+/// without the fast start, 50 ms later. The wait ends at the first frame, or after two seconds when
+/// no window draws.
+pub(crate) fn first_frame_pending() -> bool {
+    let began = FAST_START_AT_MS.load(Ordering::Acquire);
+    began != 0
+        && now_ms().saturating_sub(began - 1) < FIRST_FRAME_WAIT.as_millis() as u64
+        && !FIRST_FRAME_PRESENTED.load(Ordering::Acquire)
+}
+
 /// How long, at most, the frames after the first are left undrawn while WARP shows the first one
 /// and the card's devices are being made (the fast start). The card's device takes 70 to 170 ms.
 pub(crate) const UPGRADE_WAIT: Duration = Duration::from_millis(300);
