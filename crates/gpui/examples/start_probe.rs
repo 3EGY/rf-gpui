@@ -1,6 +1,7 @@
 //! One window with some text, for measuring how soon the first frame arrives
 //! (`GPUI_TRACE_START=1`, see `crates/gpui_renderer_d3d11/src/start_trace.rs`).
-//! `GPUI_PROBE_X` and `GPUI_PROBE_Y` place the window. `GPUI_PROBE_BUSY_MS=<ms>` keeps the window
+//! `GPUI_PROBE_X` and `GPUI_PROBE_Y` place the window, `GPUI_PROBE_W` and `GPUI_PROBE_H` size it (a
+//! program's window is large, and what a frame costs on the CPU depends on its size). `GPUI_PROBE_BUSY_MS=<ms>` keeps the window
 //! drawing a changing colour for that long after the first frame, as a program does while its
 //! content arrives.
 
@@ -54,7 +55,10 @@ fn main() {
                 px(number("GPUI_PROBE_X", 2700.0)),
                 px(number("GPUI_PROBE_Y", 100.0)),
             ),
-            size(px(500.0), px(300.0)),
+            size(
+                px(number("GPUI_PROBE_W", 500.0)),
+                px(number("GPUI_PROBE_H", 300.0)),
+            ),
         );
         cx.open_window(
             WindowOptions {
