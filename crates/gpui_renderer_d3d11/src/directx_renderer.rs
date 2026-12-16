@@ -1367,7 +1367,11 @@ impl DirectComposition {
     /// interface moved to others.
     fn new(hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device()?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+        // The window's content is its TOPMOST composition target. A window can have two targets,
+        // one above and one below its child windows, and the application draws its own glass
+        // backdrop on the lower one: with the content on the lower target that one was taken, the
+        // glass could not be made ("window already composed") and the window fell back to Mica.
+        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
         Ok(Self {
