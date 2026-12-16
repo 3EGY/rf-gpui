@@ -6,6 +6,7 @@ mod dialog;
 mod direct_write;
 mod dispatcher;
 mod display;
+pub mod dnd_hint;
 mod graphics;
 mod keyboard;
 mod messages;

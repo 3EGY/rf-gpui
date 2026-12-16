@@ -14,6 +14,7 @@ with the upstream commit, so nobody ports it twice.
 |---|---|---|
 | The link name is `rf_gpui` | gpui-kit 1.0 names `gpui-fast` as an optional dependency, which also links `gpui`; Cargo refuses two crates with one link name even when one is unused | `crates/gpui/Cargo.toml`, `build.rs`, `gpui_renderer_metal/build.rs` |
 | `compat/gpui-component`: gpui-component 1.0.0 with one line changed | it built `FontFeatures` by its old public field; upstream made the field private (`FontFeatures::new`) | `compat/gpui-component/src/time/time_field.rs` |
+| The drop effect shown over a window is the application's (`dnd_hint::set`), with Ctrl, Shift and Alt overriding like File Explorer | the stock drop target reports "copy" for every drag, so a same-volume drop never showed "move"; `Drop` still returns COPY so a source never deletes originals | `crates/gpui_platform_windows/src/dnd_hint.rs`, `window.rs` (`WindowsDragDropHandler`) |
 
 ## Already upstream (not carried)
 
