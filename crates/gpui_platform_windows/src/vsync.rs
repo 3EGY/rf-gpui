@@ -28,14 +28,42 @@ const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
 
 /// The display's refresh period in microseconds (0 until a vsync provider has measured it).
 static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+/// When the vsync thread last woke for a vblank, in nanoseconds after `ORIGIN` (0: never).
+static LAST_VSYNC_NS: AtomicU64 = AtomicU64::new(0);
+static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 /// The refresh period the vsync thread follows (60 Hz until it has measured one).
-#[cfg(test)]
 pub(crate) fn interval() -> Duration {
     match INTERVAL_US.load(Ordering::Relaxed) {
         0 => DEFAULT_VSYNC_INTERVAL,
         us => Duration::from_micros(us),
     }
+}
+
+/// The last vblank the vsync thread woke for, if it was within the last two refresh periods.
+/// Frames drawn for that vblank are shown at evenly spaced times, so motion stepped by this clock
+/// (smooth scrolling) moves evenly on screen, unlike motion stepped by the time `WM_PAINT`
+/// happened to arrive.
+pub(crate) fn last_vsync() -> Option<Instant> {
+    recent_vblank(
+        *ORIGIN,
+        LAST_VSYNC_NS.load(Ordering::Acquire),
+        Instant::now(),
+        interval(),
+    )
+}
+
+fn recent_vblank(
+    origin: Instant,
+    stamp_ns: u64,
+    now: Instant,
+    interval: Duration,
+) -> Option<Instant> {
+    if stamp_ns == 0 {
+        return None;
+    }
+    let at = origin + Duration::from_nanos(stamp_ns);
+    (now.saturating_duration_since(at) < interval * 2).then_some(at)
 }
 
 pub(crate) struct VSyncProvider {
@@ -51,6 +79,8 @@ impl VSyncProvider {
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
         let f = Box::new(|| unsafe { DwmFlush().is_ok() });
         INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
+        #[cfg(feature = "d3d11")]
+        gpui_renderer_d3d11::set_refresh_period(interval);
         Self { interval, f }
     }
 
@@ -70,6 +100,7 @@ impl VSyncProvider {
             std::thread::sleep(self.interval);
             FrameRequestSource::LocalSchedule
         } else {
+            LAST_VSYNC_NS.store(ORIGIN.elapsed().as_nanos().max(1) as u64, Ordering::Release);
             FrameRequestSource::NativeCallback
         }
     }
@@ -131,5 +162,22 @@ mod tests {
         };
 
         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+    }
+
+    #[test]
+    fn a_vblank_is_recent_for_two_refresh_periods_and_never_before_one_was_seen() {
+        let origin = Instant::now();
+        let period = Duration::from_millis(10);
+        let at = |ms| origin + Duration::from_millis(ms);
+
+        assert_eq!(recent_vblank(origin, 0, at(5), period), None);
+        assert_eq!(recent_vblank(origin, 4_000_000, at(5), period), Some(at(4)));
+        assert_eq!(
+            recent_vblank(origin, 4_000_000, at(23), period),
+            Some(at(4))
+        );
+        assert_eq!(recent_vblank(origin, 4_000_000, at(24), period), None);
+        // A stamp a hair after the clock read (another thread stamped in between) is still recent.
+        assert_eq!(recent_vblank(origin, 6_000_000, at(5), period), Some(at(6)));
     }
 }

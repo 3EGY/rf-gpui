@@ -19,11 +19,11 @@ use gpui::{
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
-    Foundation::HWND,
+    Foundation::{HWND, LPARAM, WPARAM},
     Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
     UI::WindowsAndMessaging::{
-        IsIconic, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-        ShowWindow,
+        IsIconic, PostMessageW, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE,
+        SW_SHOWNOACTIVATE, ShowWindow, WM_MOUSEWHEEL,
     },
 };
 
@@ -215,6 +215,41 @@ fn frames_come_when_asked_for_and_not_otherwise() -> anyhow::Result<()> {
                     ensure!(
                         kept == plain + 1,
                         "an invalidation made during a draw: {kept} paints, a plain update {plain}"
+                    );
+
+                    // A smooth wheel scroll is played out over the next frames, which nothing but
+                    // the platform knows of: frames keep coming while it runs, and stop when it is
+                    // done. One notch, posted to the window itself.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    let paints = count(&PAINTS);
+                    // SAFETY: A message for the test's own window, posted from its own UI thread.
+                    unsafe {
+                        PostMessageW(
+                            Some(hwnd),
+                            WM_MOUSEWHEEL,
+                            WPARAM((120u32 << 16) as usize),
+                            LPARAM(0),
+                        )
+                    }?;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let scrolling = count(&PAINTS) - paints;
+                    let paints = count(&PAINTS);
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let after = count(&PAINTS) - paints;
+                    println!("a wheel notch: {scrolling} paints while it ran, {after} after");
+                    ensure!(
+                        scrolling >= 10,
+                        "a smooth wheel scroll drew only {scrolling} frames"
+                    );
+                    ensure!(
+                        after <= 2,
+                        "frames went on after a smooth wheel scroll ended: {after}"
                     );
 
                     // (c) A hidden window asks for nothing, and is drawn when it is shown.

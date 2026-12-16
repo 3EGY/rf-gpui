@@ -3,8 +3,9 @@ use std::{
     slice,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -22,7 +23,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Direct3D11::{D3D11_RLDO_DETAIL, ID3D11Debug};
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
         Graphics::{
             Direct3D::{D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
             Direct3D11::{
@@ -54,11 +55,13 @@ use windows::{
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
                 DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+                IDXGIDevice, IDXGIFactory6, IDXGISwapChain1, IDXGISwapChain2,
             },
         },
+        System::Threading::WaitForSingleObject,
     },
     core::{HSTRING, Interface},
 };
@@ -135,6 +138,9 @@ struct DirectXResources {
     // Direct3D rendering objects
     /// `None` for offscreen renderers, which draw into a plain texture.
     swap_chain: Option<IDXGISwapChain1>,
+    /// Signalled when the swap chain can take a frame without queueing it behind another (see
+    /// `FrameLatency`).
+    frame_latency: Option<FrameLatency>,
     render_target: Option<ID3D11Texture2D>,
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_texture: ID3D11Texture2D,
@@ -388,14 +394,23 @@ impl D3D11Renderer {
 
     #[inline]
     fn present(&mut self) -> Result<()> {
-        let swap_chain = self
-            .resources
-            .as_ref()
-            .context("resources missing")?
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let swap_chain = resources
             .swap_chain
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
-        let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
+        // A frame the swap chain has room for is shown at the next vblank (sync interval 1), so
+        // each vblank shows exactly one frame. With sync interval 0 the compositor showed whichever
+        // frame was newest when it composed: frames drawn just after a vblank came in late or two
+        // at a time, a third of them were never shown (PresentMon: 152 of 485 while scrolling at
+        // 180 Hz) and the ones shown stayed up for one to four vblanks, which looks like stutter.
+        // Without room (the window is not being composed, or a frame came out of turn) it is
+        // presented as before rather than waiting for one.
+        let sync_interval = match &resources.frame_latency {
+            Some(frame_latency) if frame_latency.wait() => 1,
+            _ => 0,
+        };
+        let result = unsafe { swap_chain.Present(sync_interval, DXGI_PRESENT(0)) };
         result.ok().context("Presenting swap chain failed")
     }
 
@@ -718,7 +733,7 @@ impl D3D11Renderer {
                         width,
                         height,
                         RENDER_TARGET_FORMAT,
-                        DXGI_SWAP_CHAIN_FLAG(0),
+                        SWAP_CHAIN_FLAGS,
                     )
                     .context("Failed to resize swap chain")?;
             }
@@ -1053,8 +1068,10 @@ impl DirectXResources {
         ) = create_resources(devices, swap_chain.as_ref(), width, height)?;
         set_rasterizer_state(&devices.device, &devices.device_context)?;
 
+        let frame_latency = swap_chain.as_ref().and_then(FrameLatency::new);
         Ok(Self {
             swap_chain,
+            frame_latency,
             render_target: Some(render_target),
             render_target_view,
             depth_stencil_texture,
@@ -1522,7 +1539,7 @@ fn create_swap_chain_for_composition(
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-        Flags: 0,
+        Flags: SWAP_CHAIN_FLAGS.0 as u32,
     };
     Ok(unsafe { dxgi_factory.CreateSwapChainForComposition(device, &desc, None)? })
 }
@@ -1550,7 +1567,7 @@ fn create_swap_chain(
         Scaling: DXGI_SCALING_NONE,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-        Flags: 0,
+        Flags: SWAP_CHAIN_FLAGS.0 as u32,
     };
     let swap_chain =
         unsafe { dxgi_factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None) }?;
@@ -1905,6 +1922,63 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
 
 const BUFFER_COUNT: usize = 3;
 
+/// Every window swap chain is made, and resized, with a frame-latency waitable object (see
+/// `FrameLatency`).
+const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+
+/// The display's refresh period in microseconds, as the platform's vsync thread measured it (0:
+/// not yet; 60 Hz is assumed). Bounds how long `present` waits for room in the swap chain.
+static REFRESH_PERIOD_US: AtomicU32 = AtomicU32::new(0);
+
+/// Tells the renderers the display's refresh period, so that presenting never waits for longer
+/// than about one of them.
+pub fn set_refresh_period(period: Duration) {
+    REFRESH_PERIOD_US.store(
+        period.as_micros().min(u32::MAX as u128) as u32,
+        Ordering::Relaxed,
+    );
+}
+
+/// How long to wait for room in a swap chain's queue: a little over one refresh period, and never
+/// more than 20 ms.
+fn room_wait_ms(refresh_period_us: u32) -> u32 {
+    let period_us = if refresh_period_us == 0 {
+        16_667
+    } else {
+        refresh_period_us
+    };
+    (period_us.div_ceil(1000) + 1).min(20)
+}
+
+/// A swap chain's frame-latency waitable object, with one frame allowed in its queue. It is
+/// signalled when the frame presented last has been taken by the compositor, that is when a frame
+/// presented now is shown at the next vblank.
+struct FrameLatency(HANDLE);
+
+impl FrameLatency {
+    fn new(swap_chain: &IDXGISwapChain1) -> Option<Self> {
+        let swap_chain = swap_chain.cast::<IDXGISwapChain2>().log_err()?;
+        unsafe {
+            swap_chain.SetMaximumFrameLatency(1).log_err()?;
+            let handle = swap_chain.GetFrameLatencyWaitableObject();
+            (!handle.is_invalid()).then_some(Self(handle))
+        }
+    }
+
+    /// Waits for room in the queue, at most a little over one refresh period: true when there is
+    /// room.
+    fn wait(&self) -> bool {
+        let wait_ms = room_wait_ms(REFRESH_PERIOD_US.load(Ordering::Relaxed));
+        unsafe { WaitForSingleObject(self.0, wait_ms) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for FrameLatency {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0).log_err() };
+    }
+}
+
 pub(crate) mod shader_resources {
     use anyhow::Result;
 
@@ -1969,5 +2043,24 @@ pub(crate) mod shader_resources {
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod frame_latency_tests {
+    use super::room_wait_ms;
+
+    #[test]
+    fn presenting_waits_a_little_over_one_refresh_period_and_never_long() {
+        // 60 Hz until the platform has measured the display.
+        assert_eq!(room_wait_ms(0), 18);
+        assert_eq!(room_wait_ms(16_667), 18);
+        // 180 Hz: 5.6 ms, so 7 ms at most.
+        assert_eq!(room_wait_ms(5_556), 7);
+        // 300 Hz.
+        assert_eq!(room_wait_ms(3_333), 5);
+        // A slow display (30 Hz) or a nonsense period does not hold the UI thread for long.
+        assert_eq!(room_wait_ms(33_333), 20);
+        assert_eq!(room_wait_ms(u32::MAX), 20);
     }
 }

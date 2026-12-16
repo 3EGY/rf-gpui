@@ -1002,7 +1002,10 @@ impl WindowsWindowInner {
     fn smooth_step(&self) -> Option<PlatformInput> {
         let mut slot = self.state.smooth_scroll.borrow_mut();
         let smooth = slot.as_mut()?;
-        let now = std::time::Instant::now();
+        // Stepped by the vblank clock, not by when this paint arrived: the frames are shown at
+        // evenly spaced vblanks, and a step sized by the paint's own (jittery) time would move the
+        // list unevenly on screen.
+        let now = crate::vsync::last_vsync().unwrap_or_else(std::time::Instant::now);
         let dt = now.saturating_duration_since(smooth.last).as_secs_f32();
         smooth.last = now;
         let (step, done) = smooth_slice(smooth.remaining, dt.clamp(0.001, 0.05));
