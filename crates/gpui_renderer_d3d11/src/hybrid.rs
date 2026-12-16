@@ -384,6 +384,107 @@ pub(crate) fn forget_frames() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Load figures for the application's Settings line
+// ---------------------------------------------------------------------------------------------
+
+/// What the application's Settings page shows under the drawing method.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LoadSnapshot {
+    /// The busiest 3D engine of the system in percent, this process's own use left out; `None`
+    /// while nobody watches the load (see [`watch_load`]) or no counter could be opened.
+    pub gpu_percent: Option<f32>,
+    /// The whole system's processor use in percent; `None` while nobody watches the load.
+    pub cpu_percent: Option<f32>,
+    /// What the most recent frame took (draw and present) in milliseconds, 0 before the first.
+    pub last_frame_ms: f32,
+}
+
+/// How long a [`watch_load`] request keeps the sampling going without being repeated.
+const WATCH_LEASE_MS: u64 = 30_000;
+/// "No figure" in the load atomics.
+const NO_FIGURE: u32 = u32::MAX;
+
+static LAST_FRAME_US: AtomicU64 = AtomicU64::new(0);
+static GPU_X10: AtomicU32 = AtomicU32::new(NO_FIGURE);
+static CPU_X10: AtomicU32 = AtomicU32::new(NO_FIGURE);
+/// Until when (`now_ms`) the load is wanted; 0 is not at all.
+static WATCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+static LOAD_THREAD_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// The latest load figures: the last frame's time is always there (the renderers time every
+/// frame); the two loads are there while [`watch_load`] is on.
+pub fn load_snapshot() -> LoadSnapshot {
+    let load = |a: &AtomicU32| {
+        let v = a.load(Ordering::Relaxed);
+        (v != NO_FIGURE).then(|| v as f32 / 10.0)
+    };
+    LoadSnapshot {
+        gpu_percent: load(&GPU_X10),
+        cpu_percent: load(&CPU_X10),
+        last_frame_ms: LAST_FRAME_US.load(Ordering::Relaxed) as f32 / 1000.0,
+    }
+}
+
+/// Called by a renderer after each presented frame: one atomic store.
+pub(crate) fn note_frame_time(elapsed: Duration) {
+    LAST_FRAME_US.store(elapsed.as_micros() as u64, Ordering::Relaxed);
+}
+
+/// Asks for the two loads of [`load_snapshot`] (the application turns it on while its Settings
+/// page shows them) or lets them go. The sampling is its own thread with its own counters and is
+/// no part of the automatic policy: nothing is moved because of it, and while it is off nothing
+/// runs and nothing is held. An `on` request lasts 30 s and is renewed by asking again, so a page
+/// that is closed without asking for `false` does not leave the thread running; opening the
+/// counters costs some 300 ms of one core, on that thread.
+pub fn watch_load(on: bool) {
+    if !on {
+        WATCH_UNTIL_MS.store(0, Ordering::Relaxed);
+        return;
+    }
+    WATCH_UNTIL_MS.store(now_ms() + WATCH_LEASE_MS, Ordering::Relaxed);
+    if LOAD_THREAD_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("LoadWatch".into())
+        .spawn(load_watch_main);
+    if let Err(err) = started {
+        LOAD_THREAD_RUNNING.store(false, Ordering::Release);
+        log::error!("could not start the load watch: {err}");
+    }
+}
+
+fn load_wanted() -> bool {
+    now_ms() < WATCH_UNTIL_MS.load(Ordering::Relaxed)
+}
+
+fn load_watch_main() {
+    loop {
+        let mut gpu_counter = GpuCounter::open();
+        let mut cpu = CpuSampler::new();
+        while load_wanted() {
+            std::thread::sleep(TICK);
+            let store = |a: &AtomicU32, v: Option<f32>| {
+                a.store(
+                    v.map_or(NO_FIGURE, |v| (v * 10.0).round() as u32),
+                    Ordering::Relaxed,
+                );
+            };
+            store(&GPU_X10, gpu_counter.as_mut().and_then(GpuCounter::sample));
+            store(&CPU_X10, cpu.sample());
+        }
+        drop(gpu_counter);
+        GPU_X10.store(NO_FIGURE, Ordering::Relaxed);
+        CPU_X10.store(NO_FIGURE, Ordering::Relaxed);
+        LOAD_THREAD_RUNNING.store(false, Ordering::Release);
+        // (a request that came between the last look and the flag has found the flag set)
+        if !load_wanted() || LOAD_THREAD_RUNNING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Policy
 // ---------------------------------------------------------------------------------------------
 
@@ -1140,5 +1241,38 @@ mod tests {
         }
         assert!(!monitor_running(), "the monitor did not end");
         forget_frames();
+    }
+
+    #[test]
+    fn the_loads_are_sampled_only_while_they_are_watched() {
+        let _state = TEST_STATE.lock();
+        note_frame_time(Duration::from_micros(2500));
+        let idle = load_snapshot();
+        assert_eq!(idle.last_frame_ms, 2.5);
+        assert_eq!(
+            idle.cpu_percent, None,
+            "the load was read with nobody watching"
+        );
+        assert!(!LOAD_THREAD_RUNNING.load(Ordering::Acquire));
+        watch_load(true);
+        let until = Instant::now() + Duration::from_secs(10);
+        while load_snapshot().cpu_percent.is_none() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cpu = load_snapshot()
+            .cpu_percent
+            .expect("no CPU load while watching");
+        assert!((0.0..=100.0).contains(&cpu));
+        watch_load(false);
+        let until = Instant::now() + Duration::from_secs(10);
+        while LOAD_THREAD_RUNNING.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !LOAD_THREAD_RUNNING.load(Ordering::Acquire),
+            "the load watch did not end"
+        );
+        assert_eq!(load_snapshot().cpu_percent, None);
+        assert_eq!(load_snapshot().gpu_percent, None);
     }
 }

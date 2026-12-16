@@ -648,21 +648,27 @@ impl D3D11Renderer {
                 return Ok(());
             }
         }
-        // (the frame times are read only while the automatic policy is on)
-        let started = crate::hybrid::watching_frames().then(std::time::Instant::now);
+        // (every frame is timed for the last frame's figure; the policy reads the times only
+        // while it is on)
+        let started = std::time::Instant::now();
+        let watching = crate::hybrid::watching_frames();
         self.render(scene, clear_color(background_appearance))?;
         self.present()?;
         crate::start_trace::mark_once("first frame present returns");
         crate::hybrid::note_first_frame();
         self.frames_drawn += 1;
         self.drawn_size = size;
-        if started.is_some() {
+        if watching {
             crate::hybrid::note_frame_presented();
         }
         if self.commit_pending {
             self.commit_new_swap_chain()?;
-        } else if let Some(started) = started {
-            crate::hybrid::record_frame(started.elapsed());
+        } else {
+            let elapsed = started.elapsed();
+            crate::hybrid::note_frame_time(elapsed);
+            if watching {
+                crate::hybrid::record_frame(elapsed);
+            }
         }
         Ok(())
     }
