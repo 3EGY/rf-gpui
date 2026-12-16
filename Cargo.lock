@@ -2274,9 +2274,14 @@ name = "gpui_platform"
 version = "0.3.0"
 dependencies = [
  "anyhow",
+ "async-io",
+ "async-process",
+ "block2 0.6.2",
  "console_error_panic_hook",
  "criterion",
+ "futures",
  "gpui",
+ "gpui-macros",
  "gpui_bench_metrics",
  "gpui_platform",
  "gpui_platform_ios",
@@ -2285,6 +2290,12 @@ dependencies = [
  "gpui_platform_web",
  "gpui_platform_windows",
  "gpui_renderer_wgpu",
+ "inventory",
+ "libtest-mimic",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "raw-window-handle",
 ]
 
 [[package]]
@@ -2399,14 +2410,11 @@ dependencies = [
  "foreign-types",
  "futures",
  "gpui",
- "gpui-macros",
  "gpui_platform_apple",
  "gpui_renderer_metal",
  "gpui_scheduler",
  "gpui_util",
- "inventory",
  "itertools 0.14.0",
- "libtest-mimic",
  "log",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",

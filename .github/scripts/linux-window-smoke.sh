@@ -7,16 +7,28 @@ case "${1:-}" in
     *) echo "Usage: $0 x11|wayland" >&2; exit 2 ;;
 esac
 
-cargo build --locked -p gpui_platform --no-default-features --features "$1" --example platform_smoke
+platform=(--locked -p gpui_platform --no-default-features --features "$1")
+cargo build "${platform[@]}" --example platform_smoke
+cargo test "${platform[@]}" --test native --test lifecycle --no-run
 smoke="${CARGO_TARGET_DIR:-target}/debug/examples/platform_smoke"
+
+run_tests() {
+    timeout --kill-after=5s 45s "$smoke"
+    cargo test "${platform[@]}" --test native --test lifecycle
+}
 
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
 export LIBGL_ALWAYS_SOFTWARE=1
 export XDG_RUNTIME_DIR
 XDG_RUNTIME_DIR="$(mktemp -d)"
 compositor_pid=''
+wm_pid=''
 cleanup() {
     local status=$?
+    if [[ -n "$wm_pid" ]]; then
+        kill "$wm_pid" 2>/dev/null || true
+        wait "$wm_pid" 2>/dev/null || true
+    fi
     if [[ -n "$compositor_pid" ]]; then
         if (( status != 0 )) && [[ -f "$XDG_RUNTIME_DIR/sway.log" ]]; then
             cat "$XDG_RUNTIME_DIR/sway.log" >&2
@@ -31,20 +43,33 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-if [[ "$1" == x11 && "$OSTYPE" != freebsd* ]]; then
-    xvfb-run -a -s '-screen 0 1024x768x24' timeout --kill-after=5s 45s "$smoke"
-    exit
-elif [[ "$1" == x11 ]]; then
-    # FreeBSD ships Xvfb without xvfb-run. -displayfd reports the display once it is ready.
+if [[ "$1" == x11 ]]; then
+    # Share one server across both binaries. -displayfd reports the display once it is ready.
     coproc { exec Xvfb -displayfd 1 -screen 0 1024x768x24 -nolisten tcp; }
     compositor_pid=$COPROC_PID
     read -r -t 15 display <&"${COPROC[0]}"
-    DISPLAY=":$display" timeout --kill-after=5s 45s "$smoke"
-    exit
+    export DISPLAY=":$display"
+    # Keep exercising unmanaged X11 before testing EWMH requests.
+    unset GPUI_TEST_WINDOW_MANAGER
+    run_tests
+    # Openbox runs its startup command after it takes over the display.
+    openbox --sm-disable --startup "touch '$XDG_RUNTIME_DIR/openbox-ready'" &
+    wm_pid=$!
+    for _ in {1..100}; do
+        if [[ -f "$XDG_RUNTIME_DIR/openbox-ready" ]]; then
+            cargo test "${platform[@]}" --test native -- --ignored
+            exit
+        fi
+        kill -0 "$wm_pid" || break
+        sleep 0.1
+    done
+    echo 'Openbox did not register with Xvfb.' >&2
+    exit 1
 fi
 
 # GPUI needs a wl_seat even without input; Sway provides one under its headless backend.
-printf 'xwayland disable\noutput HEADLESS-1 resolution 1024x768\n' > "$XDG_RUNTIME_DIR/sway.conf"
+# Float the native tests, not the smoke example. Older Sway doesn't support [all].
+printf 'xwayland disable\noutput HEADLESS-1 resolution 1024x768\nfor_window [app_id="^gpui-native-test$"] floating enable\n' > "$XDG_RUNTIME_DIR/sway.conf"
 WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman \
     sway -c "$XDG_RUNTIME_DIR/sway.conf" > "$XDG_RUNTIME_DIR/sway.log" 2>&1 &
 compositor_pid=$!
@@ -52,7 +77,8 @@ for attempt in {1..100}; do
     for socket in "$XDG_RUNTIME_DIR"/wayland-*; do
         if [[ -S "$socket" ]]; then
             export WAYLAND_DISPLAY="${socket##*/}"
-            timeout --kill-after=5s 45s "$smoke"
+            export GPUI_TEST_WINDOW_MANAGER=1
+            run_tests
             exit
         fi
     done

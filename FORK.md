@@ -1,8 +1,8 @@
 # rf-gpui: rustyfiles' fork of GPUI
 
-A fork of `zed-industries/gpui` (branch `rf` on top of upstream `main`, started at bcff3921, version 0.3.0).
+A fork of `zed-industries/gpui` (branch `rf` on top of upstream `main`, started at bcff3921, version 0.3.0; upstream merged up to e4ebb1a8 on 2026-12-16).
 rustyfiles patches every `gpui*` crate by path (or git) to this repository; `origin` stays upstream, so
-`git fetch origin && git rebase origin/main` brings upstream's work in.
+`git fetch origin && git merge origin/main` brings upstream's work in (a merge, not a rebase: the application pins revisions of `rf`).
 
 Every change we carry is one commit and one row here: what it does, why (the rustyfiles issue or the
 measurement), and where. A change that upstream already has is not carried; it is listed at the end
