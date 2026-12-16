@@ -253,10 +253,16 @@ impl D3D11Session {
         Ok(renderer)
     }
 
-    /// Rebuilds one window's resources using the recovered session's devices.
-    pub fn recover_renderer(&self, renderer: &mut D3D11Renderer) -> Result<()> {
+    /// Rebuilds one window's resources using the recovered session's devices. `presentable` is
+    /// whether the window's contents can reach the screen right now (shown, not minimized, not on
+    /// another desktop).
+    pub fn recover_renderer(&self, renderer: &mut D3D11Renderer, presentable: bool) -> Result<()> {
         let devices = self.devices.get()?;
-        if self.planned {
+        // A planned move keeps the old devices alive until the window has drawn a frame on the new
+        // ones, and a window that is not presented draws none (a dock's hidden pop-ups): it would
+        // hold the card it was to leave, and its buffers, until it is shown. Nobody sees such a
+        // window, so it is rebuilt at once, as after a lost device, and drawn when it is shown.
+        if self.planned && presentable {
             renderer.switch_devices(devices)
         } else {
             renderer.handle_device_lost(devices)
@@ -525,6 +531,41 @@ mod early_devices_tests {
         );
         assert!(!session.devices.upgrade_started.load(Ordering::Relaxed));
         drop(release);
+        Ok(())
+    }
+
+    /// A session whose devices came from a planned move, and a renderer on other devices.
+    fn moved_session_and_renderer(
+        window: &crate::directx_renderer::test_support::HiddenWindow,
+    ) -> Result<(D3D11Session, D3D11Renderer)> {
+        let mut session = D3D11Session::with_early_devices(None, false)?;
+        session.planned = true;
+        let renderer = crate::directx_renderer::test_support::renderer_on(
+            window,
+            &DirectXDevices::create(true)?,
+        )?;
+        Ok((session, renderer))
+    }
+
+    #[test]
+    fn a_shown_window_keeps_its_old_devices_until_its_first_frame_on_the_new_ones() -> Result<()> {
+        let _state = hybrid::TEST_STATE.lock();
+        let window = crate::directx_renderer::test_support::HiddenWindow::new()?;
+        let (session, mut renderer) = moved_session_and_renderer(&window)?;
+        session.recover_renderer(&mut renderer, true)?;
+        assert!(session.renderer_is_current(&renderer));
+        assert!(renderer.is_waiting_to_commit());
+        Ok(())
+    }
+
+    #[test]
+    fn a_window_that_is_not_presented_lets_go_of_its_old_devices_at_once() -> Result<()> {
+        let _state = hybrid::TEST_STATE.lock();
+        let window = crate::directx_renderer::test_support::HiddenWindow::new()?;
+        let (session, mut renderer) = moved_session_and_renderer(&window)?;
+        session.recover_renderer(&mut renderer, false)?;
+        assert!(session.renderer_is_current(&renderer));
+        assert!(renderer.has_nothing_retired());
         Ok(())
     }
 }

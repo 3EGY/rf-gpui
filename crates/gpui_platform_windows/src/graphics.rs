@@ -124,9 +124,13 @@ impl GraphicsRenderer {
     }
 
     #[cfg(feature = "d3d11")]
-    pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
+    pub(crate) fn recover(
+        &mut self,
+        session: &GraphicsSession,
+        presentable: bool,
+    ) -> Option<Result<()>> {
         match self {
-            Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
+            Self::D3D11(renderer) => Some(session.recover_renderer(renderer, presentable)),
             // (made later, on the devices of that moment)
             Self::Waiting(_) => None,
             #[cfg(test)]
