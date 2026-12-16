@@ -2017,6 +2017,11 @@ impl WindowsWindowInner {
         let mut request_frame = self.state.callbacks.request_frame.take()?;
         #[cfg(test)]
         crate::demand::probe::PAINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Validated before the draw, not after it. A frame that takes longer than a refresh period
+        // is still being drawn when the vsync thread invalidates the window for the next one; a
+        // `ValidateRect` at the end wiped that invalidation, the request behind it was already used
+        // up, and no frame came until the next input: a smooth wheel scroll then moved once per notch.
+        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         self.state.direct_manipulation.update();
 
@@ -2058,7 +2063,6 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
-        unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 
         // What the platform plays out frame by frame needs the next frame asked for: the core
         // asks only for what it knows of.

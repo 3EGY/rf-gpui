@@ -20,6 +20,7 @@ use gpui::{
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::HWND,
+    Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
     UI::WindowsAndMessaging::{
         IsIconic, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
         ShowWindow,
@@ -36,12 +37,19 @@ use crate::{
 struct Content {
     step: u32,
     animate: bool,
+    /// Invalidates the window from inside the next frame, as the vsync thread does when it asks
+    /// for a frame while one is still being drawn.
+    invalidate_during_draw: bool,
 }
 
 impl Render for Content {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if self.animate {
             window.request_animation_frame();
+        }
+        if std::mem::take(&mut self.invalidate_during_draw) {
+            // SAFETY: This window, on its own UI thread, inside its own draw.
+            unsafe { _ = RedrawWindow(Some(hwnd_of(window)), None, None, RDW_INVALIDATE) };
         }
         div()
             .size_full()
@@ -104,6 +112,7 @@ fn frames_come_when_asked_for_and_not_otherwise() -> anyhow::Result<()> {
                 cx.new(|_| Content {
                     step: 0,
                     animate: false,
+                    invalidate_during_draw: false,
                 })
             });
             cx.spawn(async move |cx| {
@@ -172,6 +181,40 @@ fn frames_come_when_asked_for_and_not_otherwise() -> anyhow::Result<()> {
                     ensure!(
                         paints <= 2 && presents <= 2,
                         "an idle window had {paints} paints and {presents} presents in a second"
+                    );
+
+                    // A frame asked for by an update is one paint (the control for the next).
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    let paints = count(&PAINTS);
+                    update(cx, None)?;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let plain = count(&PAINTS) - paints;
+                    println!("a plain update: {plain} paints");
+
+                    // An invalidation that arrives while a frame is being drawn is kept: it is a paint
+                    // of its own after the frame's (one that was validated at the end of the frame is
+                    // lost, and so is the frame that asked for it).
+                    cx.background_executor()
+                        .timer(Duration::from_millis(300))
+                        .await;
+                    let paints = count(&PAINTS);
+                    handle.update(cx, |view, _, cx| {
+                        view.step += 1;
+                        view.invalidate_during_draw = true;
+                        cx.notify();
+                    })?;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let kept = count(&PAINTS) - paints;
+                    println!("an invalidation during the draw: {kept} paints");
+                    ensure!(
+                        kept == plain + 1,
+                        "an invalidation made during a draw: {kept} paints, a plain update {plain}"
                     );
 
                     // (c) A hidden window asks for nothing, and is drawn when it is shown.
