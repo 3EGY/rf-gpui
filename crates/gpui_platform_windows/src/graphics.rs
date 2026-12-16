@@ -146,6 +146,25 @@ impl GraphicsRenderer {
         }
     }
 
+    /// Whether frames are being left undrawn on purpose (the fast start): the window asks for
+    /// frames meanwhile.
+    pub(crate) fn is_holding_frames(&self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.is_holding_frames(),
+            _ => false,
+        }
+    }
+
+    /// True once when the frames left undrawn have to be made up for with a forced frame.
+    pub(crate) fn take_hold_ended(&mut self) -> bool {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.take_hold_ended(),
+            _ => false,
+        }
+    }
+
     pub(crate) fn mark_drawable(&mut self) {
         match *self {
             #[cfg(feature = "d3d11")]

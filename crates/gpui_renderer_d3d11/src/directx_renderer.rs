@@ -125,6 +125,24 @@ pub struct D3D11Renderer {
     /// WARP, see `switch_devices`): its visual keeps the old swap chain as its content until the
     /// first frame of the new devices is complete, then takes the new one.
     commit_pending: bool,
+
+    /// While WARP draws the first frames and the card's devices are still being made (the fast
+    /// start), frames after the first are not drawn, see [`FrameHold`].
+    hold: Option<FrameHold>,
+    /// Frames drawn on the current devices, and the size of the last of them.
+    frames_drawn: u32,
+    drawn_size: (u32, u32),
+}
+
+/// What the fast start does about the frames between the first and the move to the card. WARP
+/// draws on the CPU, on every core, and a program that is still loading draws a frame at every
+/// vblank of its first tenth of a second; the card takes over before they would show, so they are
+/// not drawn. The window is asked for frames meanwhile
+/// (`is_holding_frames`) and draws what it missed in one forced frame when the hold is over.
+struct FrameHold {
+    until: std::time::Instant,
+    /// A frame was left undrawn.
+    skipped: bool,
 }
 
 /// Direct3D objects
@@ -289,6 +307,9 @@ impl D3D11Renderer {
             height: 1,
             skip_draws: false,
             commit_pending: false,
+            hold: None,
+            frames_drawn: 0,
+            drawn_size: (0, 0),
         })
     }
 
@@ -529,7 +550,40 @@ impl D3D11Renderer {
         self.pipelines = pipelines;
         self.skip_draws = false;
         self.commit_pending = true;
+        // (the hold was for these devices to be replaced: they are)
+        self.hold = None;
+        self.frames_drawn = 0;
         Ok(())
+    }
+
+    /// The devices of this renderer are to be replaced soon (the fast start: WARP's, with the card's
+    /// being made): frames after the first are left undrawn for at most `wait`.
+    pub(crate) fn hold_frames_for_upgrade(&mut self, wait: Duration) {
+        self.hold = Some(FrameHold {
+            until: std::time::Instant::now() + wait,
+            skipped: false,
+        });
+    }
+
+    /// Whether frames are being left undrawn: the window has to go on asking for frames, so that
+    /// the first one after the hold is drawn (`take_hold_ended`).
+    pub fn is_holding_frames(&self) -> bool {
+        self.hold
+            .as_ref()
+            .is_some_and(|hold| hold.skipped && std::time::Instant::now() < hold.until)
+    }
+
+    /// True once when a hold that left frames undrawn is over without the devices having been
+    /// replaced: the next frame has to be a forced one, the core thinks the missed ones were shown.
+    pub fn take_hold_ended(&mut self) -> bool {
+        let over = self
+            .hold
+            .as_ref()
+            .is_some_and(|hold| std::time::Instant::now() >= hold.until);
+        if !over {
+            return false;
+        }
+        self.hold.take().is_some_and(|hold| hold.skipped)
     }
 
     /// Gives the window's visual the swap chain of the new devices, once the frame just presented
@@ -567,11 +621,23 @@ impl D3D11Renderer {
         if self.commit_pending {
             crate::start_trace::mark("move: first frame draw begins");
         }
+        let size = (self.width, self.height);
+        if let Some(hold) = &mut self.hold {
+            if self.frames_drawn > 0
+                && size == self.drawn_size
+                && std::time::Instant::now() < hold.until
+            {
+                hold.skipped = true;
+                return Ok(());
+            }
+        }
         // (the frame times are read only while the policy's monitor runs)
         let started = crate::hybrid::monitor_running().then(std::time::Instant::now);
         self.render(scene, clear_color(background_appearance))?;
         self.present()?;
         crate::start_trace::mark_once("first frame present returns");
+        self.frames_drawn += 1;
+        self.drawn_size = size;
         if self.commit_pending {
             self.commit_new_swap_chain()?;
         } else if let Some(started) = started {
@@ -2196,5 +2262,58 @@ mod frame_latency_tests {
         // A slow display (30 Hz) or a nonsense period does not hold the UI thread for long.
         assert_eq!(room_wait_ms(33_333), 20);
         assert_eq!(room_wait_ms(u32::MAX), 20);
+    }
+}
+
+#[cfg(test)]
+mod frame_hold_tests {
+    use super::*;
+    use crate::directx_devices::DirectXDevices;
+
+    fn renderer() -> Result<D3D11Renderer> {
+        D3D11Renderer::new_offscreen(
+            &DirectXDevices::create(true)?,
+            FontRenderingParams {
+                gamma_ratios: [1.0; 4],
+                grayscale_enhanced_contrast: 1.0,
+                subpixel_enhanced_contrast: 0.5,
+                is_bgr: false,
+            },
+        )
+    }
+
+    #[test]
+    fn a_hold_asks_for_frames_only_once_a_frame_was_left_undrawn() -> Result<()> {
+        let mut renderer = renderer()?;
+        renderer.hold_frames_for_upgrade(Duration::from_secs(60));
+        assert!(!renderer.is_holding_frames());
+        renderer.hold.as_mut().unwrap().skipped = true;
+        assert!(renderer.is_holding_frames());
+        // Not over: no forced frame yet, and the hold stays.
+        assert!(!renderer.take_hold_ended());
+        assert!(renderer.is_holding_frames());
+        Ok(())
+    }
+
+    #[test]
+    fn a_hold_that_ends_after_a_skipped_frame_asks_for_one_forced_frame() -> Result<()> {
+        let mut renderer = renderer()?;
+        renderer.hold_frames_for_upgrade(Duration::ZERO);
+        renderer.hold.as_mut().unwrap().skipped = true;
+        assert!(!renderer.is_holding_frames());
+        assert!(renderer.take_hold_ended());
+        // Once.
+        assert!(!renderer.take_hold_ended());
+        assert!(renderer.hold.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_hold_that_ends_with_nothing_skipped_needs_no_forced_frame() -> Result<()> {
+        let mut renderer = renderer()?;
+        renderer.hold_frames_for_upgrade(Duration::ZERO);
+        assert!(!renderer.take_hold_ended());
+        assert!(renderer.hold.is_none());
+        Ok(())
     }
 }

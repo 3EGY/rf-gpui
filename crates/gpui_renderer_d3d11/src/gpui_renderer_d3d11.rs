@@ -121,6 +121,9 @@ struct DeviceSlot {
     /// The card's devices, still being made while WARP's are in use (the fast start). The frame
     /// thread takes them once and moves the windows when they are made.
     upgrade: Mutex<Option<JoinHandle<Result<DirectXDevices>>>>,
+    /// The card's devices were being made when the first ones were taken over (the frame thread
+    /// takes `upgrade` at once, so this stays for whoever asks later).
+    upgrade_started: AtomicBool,
 }
 
 impl DeviceSlot {
@@ -130,6 +133,7 @@ impl DeviceSlot {
             devices: OnceLock::from(devices),
             early: Mutex::new(None),
             upgrade: Mutex::new(None),
+            upgrade_started: AtomicBool::new(false),
         })
     }
 
@@ -138,6 +142,7 @@ impl DeviceSlot {
             devices: OnceLock::new(),
             early: Mutex::new(Some(early)),
             upgrade: Mutex::new(None),
+            upgrade_started: AtomicBool::new(false),
         })
     }
 
@@ -160,6 +165,8 @@ impl DeviceSlot {
             None => DirectXDevices::new().map(|devices| (devices, None)),
         }
         .context("Creating DirectX devices")?;
+        self.upgrade_started
+            .store(upgrade.is_some(), Ordering::Relaxed);
         *self.upgrade.lock() = upgrade;
         made.note_in_use();
         Ok(self.devices.get_or_init(|| made))
@@ -228,14 +235,19 @@ impl D3D11Session {
         hwnd: HWND,
         font_params: FontRenderingParams,
     ) -> Result<D3D11Renderer> {
-        D3D11Renderer::new(
+        let devices = self.devices.get()?;
+        let mut renderer = D3D11Renderer::new(
             hwnd,
-            self.devices.get()?,
+            devices,
             self.disable_direct_composition,
             font_params,
             self.invalidate_devices.clone(),
         )
-        .context("Creating DirectX renderer")
+        .context("Creating DirectX renderer")?;
+        if devices.software && self.devices.upgrade_started.load(Ordering::Relaxed) {
+            renderer.hold_frames_for_upgrade(hybrid::UPGRADE_WAIT);
+        }
+        Ok(renderer)
     }
 
     /// Rebuilds one window's resources using the recovered session's devices.

@@ -2008,6 +2008,7 @@ impl WindowsWindowInner {
             || self.state.touch_fling.borrow().is_some()
             || self.state.direct_manipulation.wants_frames()
             || self.state.force_render_pending.get()
+            || self.state.renderer.borrow().is_holding_frames()
     }
 
     #[inline]
@@ -2058,6 +2059,9 @@ impl WindowsWindowInner {
         }
 
         let force_render = force_render || self.state.force_render_pending.take();
+        // Frames were left undrawn while WARP waited for the card, and the card did not come in
+        // time: the core thinks they were shown.
+        let force_render = self.state.renderer.borrow_mut().take_hold_ended() || force_render;
         if force_render {
             // Re-enable drawing after a device loss recovery. The forced render
             // will rebuild the scene with fresh atlas textures.

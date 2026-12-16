@@ -203,6 +203,10 @@ pub(crate) fn fast_start_wanted() -> bool {
     asked && mode() == RendererMode::Auto && !wanted_software()
 }
 
+/// How long, at most, the frames after the first are left undrawn while WARP shows the first one
+/// and the card's devices are being made (the fast start). The card's device takes 70 to 170 ms.
+pub(crate) const UPGRADE_WAIT: Duration = Duration::from_millis(300);
+
 /// Asks for the automatic policy of `Auto` mode (off until asked): the interface moves to WARP while
 /// the card is busy with something else and back when it calms down. Starts the load monitor thread,
 /// which exists only while the mode is `Auto` and this is on.
