@@ -29,3 +29,4 @@ with the upstream commit, so nobody ports it twice.
 
 | Change of the old fork | Upstream |
 |---|---|
+| 4f03d45: the pointer leaving a window is told to the elements (`MouseExited`) | `b63557cb` gpui_platform_windows: Send `MouseExited` when the pointer leaves a window (#326), in `handle_mouse_leave_msg` |
