@@ -259,7 +259,6 @@ pub(crate) struct WindowsWindowInner {
 impl WindowsWindowState {
     fn new(
         hwnd: HWND,
-        graphics: &WindowGraphics,
         restore: Option<Restore>,
         display: WindowsDisplay,
         min_size: Option<Size<Pixels>>,
@@ -272,7 +271,9 @@ impl WindowsWindowState {
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
         };
         let restore_from_minimized = None;
-        let renderer = graphics.create_renderer(hwnd)?;
+        // The renderer needs the graphics devices, which can still be in the making; `open` makes
+        // it (`make_renderer`) once the rest of the window is set up.
+        let renderer = GraphicsRenderer::waiting();
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;
@@ -325,6 +326,19 @@ impl WindowsWindowState {
             touch_fling: RefCell::new(None),
             smooth_scroll: RefCell::new(None),
         })
+    }
+
+    /// Makes the window's renderer on `graphics`, which waits for the devices if they are still
+    /// being made. Until then the window only notes the size it was given.
+    fn make_renderer(&self, graphics: &WindowGraphics) -> Result<()> {
+        // (made before the cell is borrowed: waiting for the devices must not hold it)
+        let mut renderer = graphics.create_renderer(self.hwnd)?;
+        let mut waiting = self.renderer.borrow_mut();
+        if let Some(size) = waiting.size_while_waiting() {
+            renderer.resize(size);
+        }
+        *waiting = renderer;
+        Ok(())
     }
 
     #[inline]
@@ -566,7 +580,6 @@ impl WindowsWindowInner {
     fn new(context: &mut WindowCreateContext, hwnd: HWND) -> Result<Rc<Self>> {
         let state = WindowsWindowState::new(
             hwnd,
-            &context.graphics,
             context.restore,
             context.display,
             context.min_size,
@@ -753,7 +766,6 @@ struct WindowCreateContext {
     min_size: Option<Size<Pixels>>,
     resources: Rc<WindowResources>,
     appearance: WindowAppearance,
-    graphics: WindowGraphics,
     parent_hwnd: Option<HWND>,
     border_offset: WindowBorderOffset,
     restore: Option<Restore>,
@@ -906,7 +918,6 @@ impl WindowResources {
             min_size: params.window_min_size,
             resources: self.clone(),
             appearance,
-            graphics,
             parent_hwnd,
             border_offset,
             restore,
@@ -952,6 +963,17 @@ impl WindowResources {
         }
         if let Some(size) = this.state.sync_geometry() {
             this.state.renderer.borrow_mut().resize(size);
+        }
+        // Only now does the window wait for the graphics devices: everything above ran while a
+        // helper thread was still making them.
+        {
+            crate::graphics::start_mark_once("window waits for the renderer");
+            let made = this.state.make_renderer(&graphics);
+            if let Err(error) = made {
+                // (dropping the handle destroys the window that was made)
+                drop(WindowsWindow { inner: this });
+                return Err(error);
+            }
         }
         #[cfg(test)]
         if let Some(after_placement) = self.after_placement.take() {

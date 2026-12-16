@@ -101,6 +101,9 @@ impl WindowGraphics {
 }
 
 pub(crate) enum GraphicsRenderer {
+    /// Not made yet: the window has been created, the devices may still be in the making. Takes
+    /// the size it is given and draws nothing.
+    Waiting(Option<Size<DevicePixels>>),
     #[cfg(feature = "d3d11")]
     D3D11(gpui_renderer_d3d11::D3D11Renderer),
     #[cfg(test)]
@@ -108,10 +111,24 @@ pub(crate) enum GraphicsRenderer {
 }
 
 impl GraphicsRenderer {
+    pub(crate) fn waiting() -> Self {
+        Self::Waiting(None)
+    }
+
+    /// The size a renderer that is not made yet was given.
+    pub(crate) fn size_while_waiting(&self) -> Option<Size<DevicePixels>> {
+        match *self {
+            Self::Waiting(size) => size,
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "d3d11")]
     pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
         match self {
             Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
+            // (made later, on the devices of that moment)
+            Self::Waiting(_) => None,
             #[cfg(test)]
             Self::Unrendered => None,
         }
@@ -123,6 +140,7 @@ impl GraphicsRenderer {
     pub(crate) fn is_current(&self, session: &GraphicsSession) -> bool {
         match self {
             Self::D3D11(renderer) => session.renderer_is_current(renderer),
+            Self::Waiting(_) => true,
             #[cfg(test)]
             Self::Unrendered => true,
         }
@@ -132,6 +150,7 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.mark_drawable(),
+            Self::Waiting(_) => {}
             #[cfg(test)]
             Self::Unrendered => {}
         }
@@ -141,6 +160,7 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.resize(_size),
+            Self::Waiting(ref mut size) => *size = Some(_size),
             #[cfg(test)]
             Self::Unrendered => {}
         }
@@ -154,6 +174,7 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.draw(_scene, _background),
+            Self::Waiting(_) => Ok(()),
             #[cfg(test)]
             Self::Unrendered => Ok(()),
         }
@@ -168,6 +189,7 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref mut renderer) => renderer.render_to_image(_scene, _background),
+            Self::Waiting(_) => anyhow::bail!("The window's renderer is not made yet"),
             #[cfg(test)]
             Self::Unrendered => anyhow::bail!("Cannot capture an unrendered test window"),
         }
@@ -177,6 +199,8 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => renderer.sprite_atlas(),
+            // (`open` makes the renderer before the window is given out: not reached)
+            Self::Waiting(_) => Arc::new(gpui::HeadlessAtlas::default()),
             #[cfg(test)]
             Self::Unrendered => Arc::new(gpui::HeadlessAtlas::default()),
         }
@@ -186,6 +210,7 @@ impl GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref renderer) => gpui_util::ResultExt::log_err(renderer.gpu_specs()),
+            Self::Waiting(_) => None,
             #[cfg(test)]
             Self::Unrendered => None,
         }
