@@ -473,8 +473,13 @@ impl D3D11Renderer {
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
         }
+        let frame_start = crate::frame_log::enabled().then(std::time::Instant::now);
         self.render(scene, clear_color(background_appearance))?;
-        self.present()
+        self.present()?;
+        if let Some(start) = frame_start {
+            crate::frame_log::record(start, start.elapsed());
+        }
+        Ok(())
     }
 
     /// Clear the render target to `clear_color` and encode every
