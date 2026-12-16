@@ -24,3 +24,6 @@ with the upstream commit, so nobody ports it twice.
 
 | Change of the old fork | Upstream |
 |---|---|
+| `b348429` The path textures are made when a window draws its first path | upstream draws paths through the tile pipeline (`path_tile_pipeline`, the curve and paint buffers) and has no window-sized intermediate or multisample path textures at all: `crates/gpui_renderer_d3d11/src/directx_renderer.rs` |
+| `77cdc99` Right-to-left glyph runs are placed right to left | `aadb652f` (#429): the text renderer's `DrawGlyphRun` places an odd bidi level's glyphs leftwards from the baseline origin: `crates/gpui_platform_windows/src/direct_write.rs` |
+| `5fa44c2` part (1): the system font collection is asked for without the check for updates | `GetSystemFontCollection(false, .., false)` in `DirectWriteTextSystem::new` and in the fallback lookup: `crates/gpui_platform_windows/src/direct_write.rs` |
