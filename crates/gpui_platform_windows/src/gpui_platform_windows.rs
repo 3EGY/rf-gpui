@@ -19,6 +19,8 @@ mod keyboard;
 mod messages;
 mod platform;
 mod reentry;
+#[cfg(all(test, feature = "d3d11"))]
+mod renderer_switch_live_test;
 mod system_notifications;
 mod system_settings;
 mod touch_pan;
@@ -44,12 +46,17 @@ pub fn set_frame_dark(dark: Option<bool>) {
     util::FRAME_DARK.store(choice, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Moving the interface between the graphics card and the CPU (WARP) while the program runs,
+/// and the fast start. See `gpui_renderer_d3d11::hybrid`.
+#[cfg(feature = "d3d11")]
+pub use gpui_renderer_d3d11::hybrid;
+
 /// Asks for software rendering: the interface is drawn by Microsoft's software rasterizer (WARP)
 /// in place of the graphics card. Call it before the platform is created, and the first devices
-/// are WARP; later it only governs the devices made after a lost one.
+/// are WARP ("the CPU from the start"); called later, the interface moves (see [`hybrid`]).
 pub fn set_software_rendering(on: bool) {
     #[cfg(feature = "d3d11")]
-    gpui_renderer_d3d11::set_software_rendering(on);
+    gpui_renderer_d3d11::hybrid::set_software_rendering(on);
     #[cfg(not(feature = "d3d11"))]
     let _ = on;
 }

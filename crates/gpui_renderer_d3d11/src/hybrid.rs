@@ -1,0 +1,745 @@
+//! Moving the interface between the graphics card and the CPU (WARP, Microsoft's software
+//! rasterizer) while the program runs.
+//!
+//! This module holds what the application chooses (`set_mode`, `set_auto_policy`,
+//! `set_fast_start`), what it can ask about (`mode`, `switch_count`, `current_backend_label`) and
+//! the automatic policy of `RendererMode::Auto`. It does not move anything itself: the frame thread
+//! compares [`wanted_software`] with the devices in use at every look it takes for a lost device
+//! (`D3D11Session::device_monitor`), makes the other devices on a helper thread and hands them to
+//! the windows through the same path a recovery from a lost device takes, except that each window
+//! keeps showing its last frame until the first frame of the new device is complete
+//! (`D3D11Renderer::switch_devices`).
+//!
+//! The load monitor (a thread that reads the GPU's 3D engines and the CPU every half second) exists
+//! only while the mode is `Auto` and the application asked for the policy with `set_auto_policy`:
+//! an idle program has no thread that wakes up for nothing.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+use windows::{
+    Win32::{
+        Foundation::FILETIME,
+        System::{
+            Performance::{
+                PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
+                PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
+                PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+            },
+            Threading::GetSystemTimes,
+        },
+    },
+    core::{PCWSTR, w},
+};
+
+use crate::directx_devices::devices_in_use;
+pub use crate::directx_devices::gpu_device_ms;
+
+/// Which device the interface is drawn with.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum RendererBackend {
+    /// A hardware Direct3D 11 device.
+    Gpu,
+    /// WARP, the software rasterizer on the CPU.
+    Cpu,
+}
+
+impl RendererBackend {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Gpu => "GPU",
+            Self::Cpu => "CPU",
+        }
+    }
+}
+
+/// What the application wants the interface drawn with.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum RendererMode {
+    /// The application's `set_software_rendering` and, when it asked for the policy
+    /// (`set_auto_policy`), the load decide.
+    Auto = 0,
+    /// Always the graphics card.
+    Gpu = 1,
+    /// Always WARP.
+    Cpu = 2,
+}
+
+impl RendererMode {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Gpu,
+            2 => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+}
+
+static MODE: AtomicU8 = AtomicU8::new(RendererMode::Auto as u8);
+/// What `Auto` wants right now: set by `set_software_rendering` and by the policy.
+static AUTO_SOFTWARE: AtomicBool = AtomicBool::new(false);
+static AUTO_POLICY: AtomicBool = AtomicBool::new(false);
+static MONITOR_RUNNING: AtomicBool = AtomicBool::new(false);
+/// No hardware device could be made on this machine: nothing is asked of the card any more.
+static HARDWARE_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+static SWITCHES: AtomicU32 = AtomicU32::new(0);
+
+/// What wakes the frame thread (set by the platform): a request that comes while the thread is
+/// parked is looked at at once, not at its next look around.
+static WAKER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> = Mutex::new(None);
+
+/// Tells the platform what wakes its frame thread.
+pub fn set_waker(waker: Arc<dyn Fn() + Send + Sync>) {
+    *WAKER.lock() = Some(waker);
+}
+
+/// Wakes the frame thread so it looks at what is wanted.
+pub(crate) fn notify() {
+    let waker = WAKER.lock().clone();
+    if let Some(waker) = waker {
+        waker();
+    }
+}
+
+/// The renderer mode the application asked for.
+pub fn mode() -> RendererMode {
+    RendererMode::from_u8(MODE.load(Ordering::Relaxed))
+}
+
+/// Chooses what draws the interface. `Gpu` or `Cpu` moves it there within about half a second (a
+/// device is made on a helper thread and the windows move to it without a flicker); `Auto` hands the
+/// choice back to the application's `set_software_rendering` and to the policy.
+pub fn set_mode(mode: RendererMode) {
+    if MODE.swap(mode as u8, Ordering::Relaxed) != mode as u8 {
+        log::info!("renderer mode set to {mode:?}");
+    }
+    ensure_monitor();
+    notify();
+}
+
+/// Asks for the software rasterizer (WARP) in place of the graphics card in `Auto` mode: from the
+/// start when called before the platform is created, as a move while the program runs when called
+/// later.
+pub fn set_software_rendering(on: bool) {
+    if AUTO_SOFTWARE.swap(on, Ordering::Relaxed) != on {
+        notify();
+    }
+}
+
+/// Whether the devices to be made are WARP's: what the mode and the application want, and always
+/// when no hardware device can be made.
+pub(crate) fn wanted_software() -> bool {
+    HARDWARE_UNAVAILABLE.load(Ordering::Relaxed)
+        || match mode() {
+            RendererMode::Cpu => true,
+            RendererMode::Gpu => false,
+            RendererMode::Auto => AUTO_SOFTWARE.load(Ordering::Relaxed),
+        }
+}
+
+pub(crate) fn note_hardware_unavailable() {
+    if !HARDWARE_UNAVAILABLE.swap(true, Ordering::Relaxed) {
+        log::warn!("no hardware device can be made: the interface stays on WARP");
+    }
+}
+
+pub(crate) fn note_switch() {
+    SWITCHES.fetch_add(1, Ordering::Relaxed);
+}
+
+static COMMITS: AtomicU32 = AtomicU32::new(0);
+
+/// A window's first frame on the new devices was shown (for the live test of the move).
+pub(crate) fn note_commit() {
+    COMMITS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// How many windows have shown their first frame on new devices since the start. For tests.
+#[doc(hidden)]
+pub fn windows_moved() -> u32 {
+    COMMITS.load(Ordering::Relaxed)
+}
+
+/// How many times the interface has moved between the card and the CPU while the program ran.
+pub fn switch_count() -> u32 {
+    SWITCHES.load(Ordering::Relaxed)
+}
+
+/// `"GPU"`, `"CPU"` or `"?"` (no devices yet), for a status bar.
+pub fn current_backend_label() -> &'static str {
+    match devices_in_use() {
+        1 => "GPU",
+        2 => "CPU",
+        _ => "?",
+    }
+}
+
+/// Asks for the automatic policy of `Auto` mode (off until asked): the interface moves to WARP while
+/// the card is busy with something else and back when it calms down. Starts the load monitor thread,
+/// which exists only while the mode is `Auto` and this is on.
+pub fn set_auto_policy(on: bool) {
+    AUTO_POLICY.store(on, Ordering::Relaxed);
+    ensure_monitor();
+}
+
+/// Whether the load monitor is running (its frame times are wanted).
+pub(crate) fn monitor_running() -> bool {
+    MONITOR_RUNNING.load(Ordering::Relaxed)
+}
+
+/// A debug aid: every so many seconds the mode flips between `Gpu` and `Cpu`
+/// (`GPUI_FLIP_SECS`), to see the switch many times.
+pub(crate) fn flip_every() -> Option<Duration> {
+    std::env::var("GPUI_FLIP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|s| *s > 0.0)
+        .map(Duration::from_secs_f64)
+}
+
+/// Moves to the other device, for `flip_every`.
+pub(crate) fn flip_now() {
+    let to_software = devices_in_use() != 2;
+    set_mode(if to_software {
+        RendererMode::Cpu
+    } else {
+        RendererMode::Gpu
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame times, a signal of the policy: a frame (draw and present) that took long
+// ---------------------------------------------------------------------------------------------
+
+static SLOW_FRAMES: AtomicU32 = AtomicU32::new(0);
+static LAST_SLOW_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Called by a renderer after a frame was drawn and presented, while the monitor runs.
+pub(crate) fn record_frame(elapsed: Duration) {
+    if elapsed > Policy::SLOW_FRAME {
+        SLOW_FRAMES.fetch_add(1, Ordering::Relaxed);
+        LAST_SLOW_AT_MS.store(now_ms(), Ordering::Relaxed);
+    } else {
+        SLOW_FRAMES.store(0, Ordering::Relaxed);
+    }
+}
+
+/// A switch just finished: the frames before it say nothing about the new device.
+pub(crate) fn forget_frames() {
+    SLOW_FRAMES.store(0, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Policy
+// ---------------------------------------------------------------------------------------------
+
+/// Tunables of the automatic policy.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct PolicyConfig {
+    /// GPU utilization at or above which the card counts as saturated.
+    pub gpu_busy: f32,
+    /// ...for at least this long.
+    pub gpu_busy_for: Duration,
+    /// Only move to WARP when the CPU is at or below this.
+    pub cpu_ok_for_warp: f32,
+    /// GPU utilization at or below which the card counts as free again.
+    pub gpu_free: f32,
+    /// ...for at least this long (back to the card).
+    pub gpu_free_for: Duration,
+    /// CPU utilization at or above which the CPU counts as saturated.
+    pub cpu_busy: f32,
+    /// ...for at least this long (back to the card, if it is not saturated).
+    pub cpu_busy_for: Duration,
+    /// Frame-time trigger: this many consecutive slow frames.
+    pub slow_frames: u32,
+    /// Never switch more often than this.
+    pub min_dwell: Duration,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self {
+            gpu_busy: 90.0,
+            gpu_busy_for: Duration::from_millis(1500),
+            cpu_ok_for_warp: 70.0,
+            gpu_free: 60.0,
+            gpu_free_for: Duration::from_secs(3),
+            cpu_busy: 90.0,
+            cpu_busy_for: Duration::from_secs(2),
+            slow_frames: 3,
+            min_dwell: Duration::from_secs(5),
+        }
+    }
+}
+
+pub(crate) struct Policy {
+    cfg: PolicyConfig,
+    last_switch: Instant,
+    gpu_high_since: Option<Instant>,
+    gpu_low_since: Option<Instant>,
+    cpu_high_since: Option<Instant>,
+}
+
+impl Policy {
+    /// A frame (draw and present) slower than this counts as slow.
+    pub(crate) const SLOW_FRAME: Duration = Duration::from_millis(50);
+
+    pub(crate) fn new(cfg: PolicyConfig, now: Instant) -> Self {
+        Self {
+            cfg,
+            last_switch: now,
+            gpu_high_since: None,
+            gpu_low_since: None,
+            cpu_high_since: None,
+        }
+    }
+
+    /// A switch was started: for the dwell time, and the timers start again.
+    pub(crate) fn note_switch(&mut self, now: Instant) {
+        self.last_switch = now;
+        self.gpu_high_since = None;
+        self.gpu_low_since = None;
+        self.cpu_high_since = None;
+    }
+
+    /// Looks at one sample. `gpu` and `cpu` are percentages (`None`: unknown), `slow_frames` the
+    /// number of slow frames in a row lately. Returns the device to move to, if any.
+    pub(crate) fn evaluate(
+        &mut self,
+        now: Instant,
+        current: RendererBackend,
+        gpu: Option<f32>,
+        cpu: Option<f32>,
+        slow_frames: u32,
+    ) -> Option<RendererBackend> {
+        let track = |since: &mut Option<Instant>, cond: bool| {
+            if cond {
+                since.get_or_insert(now);
+            } else {
+                *since = None;
+            }
+        };
+        track(
+            &mut self.gpu_high_since,
+            gpu.is_some_and(|g| g >= self.cfg.gpu_busy),
+        );
+        track(
+            &mut self.gpu_low_since,
+            gpu.is_some_and(|g| g <= self.cfg.gpu_free),
+        );
+        track(
+            &mut self.cpu_high_since,
+            cpu.is_some_and(|c| c >= self.cfg.cpu_busy),
+        );
+
+        if now.duration_since(self.last_switch) < self.cfg.min_dwell {
+            return None;
+        }
+        let held =
+            |since: Option<Instant>, d: Duration| since.is_some_and(|s| now.duration_since(s) >= d);
+        match current {
+            RendererBackend::Gpu => {
+                let cpu_has_headroom = cpu.is_none_or(|c| c <= self.cfg.cpu_ok_for_warp);
+                if held(self.gpu_high_since, self.cfg.gpu_busy_for) && cpu_has_headroom {
+                    return Some(RendererBackend::Cpu);
+                }
+                // Frames stall though the card's counter looks calm (or is not there). A little
+                // more CPU headroom is wanted than for the card rule: WARP burns CPU.
+                let cpu_ok_for_slow = cpu.is_none_or(|c| c <= 85.0);
+                if slow_frames >= self.cfg.slow_frames && cpu_ok_for_slow {
+                    return Some(RendererBackend::Cpu);
+                }
+            }
+            RendererBackend::Cpu => {
+                if held(self.gpu_low_since, self.cfg.gpu_free_for) {
+                    return Some(RendererBackend::Gpu);
+                }
+                let gpu_not_saturated = gpu.is_none_or(|g| g < self.cfg.gpu_busy - 10.0);
+                if held(self.cpu_high_since, self.cfg.cpu_busy_for) && gpu_not_saturated {
+                    return Some(RendererBackend::Gpu);
+                }
+                if slow_frames >= self.cfg.slow_frames && gpu_not_saturated {
+                    return Some(RendererBackend::Gpu);
+                }
+            }
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The load monitor
+// ---------------------------------------------------------------------------------------------
+
+const TICK: Duration = Duration::from_millis(500);
+
+fn monitor_wanted() -> bool {
+    mode() == RendererMode::Auto && AUTO_POLICY.load(Ordering::Relaxed)
+}
+
+/// Starts the load monitor when the mode is `Auto` and the application asked for the policy.
+fn ensure_monitor() {
+    if !monitor_wanted() || MONITOR_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("RendererMonitor".into())
+        .spawn(monitor_main);
+    if let Err(err) = started {
+        MONITOR_RUNNING.store(false, Ordering::Release);
+        log::error!("could not start the renderer monitor: {err}");
+    }
+}
+
+fn monitor_main() {
+    let mut gpu_counter = GpuCounter::open();
+    if gpu_counter.is_none() {
+        log::warn!("the GPU utilization counter is not available; only frame times are used");
+    }
+    let mut cpu = CpuSampler::new();
+    let mut policy = Policy::new(PolicyConfig::default(), Instant::now());
+    loop {
+        std::thread::sleep(TICK);
+        if !monitor_wanted() {
+            // (a request that comes just now starts a new thread: the flag is let go first, then
+            // the wish is looked at again)
+            MONITOR_RUNNING.store(false, Ordering::Release);
+            if monitor_wanted() && !MONITOR_RUNNING.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            return;
+        }
+        let now = Instant::now();
+        let gpu = gpu_counter.as_mut().and_then(GpuCounter::sample);
+        let cpu_percent = cpu.sample();
+        let current = match devices_in_use() {
+            1 => RendererBackend::Gpu,
+            2 => RendererBackend::Cpu,
+            _ => continue,
+        };
+        // A move is still under way: the devices in use are not what is wanted yet.
+        if (current == RendererBackend::Cpu) != wanted_software() {
+            continue;
+        }
+        if HARDWARE_UNAVAILABLE.load(Ordering::Relaxed) {
+            continue;
+        }
+        let slow = if now_ms().saturating_sub(LAST_SLOW_AT_MS.load(Ordering::Relaxed)) < 2000 {
+            SLOW_FRAMES.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        if let Some(target) = policy.evaluate(now, current, gpu, cpu_percent, slow) {
+            log::info!(
+                "renderer switch: {} -> {} (gpu {:?}%, cpu {:?}%, slow frames {slow})",
+                current.label(),
+                target.label(),
+                gpu.map(f32::round),
+                cpu_percent.map(f32::round)
+            );
+            policy.note_switch(now);
+            AUTO_SOFTWARE.store(target == RendererBackend::Cpu, Ordering::Relaxed);
+            notify();
+        }
+    }
+}
+
+struct CpuSampler {
+    prev: Option<(u64, u64, u64)>,
+}
+
+impl CpuSampler {
+    fn new() -> Self {
+        Self { prev: Self::read() }
+    }
+
+    fn read() -> Option<(u64, u64, u64)> {
+        let (mut idle, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.ok()?;
+        let ticks = |f: FILETIME| (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime);
+        Some((ticks(idle), ticks(kernel), ticks(user)))
+    }
+
+    fn sample(&mut self) -> Option<f32> {
+        let cur = Self::read()?;
+        let prev = self.prev.replace(cur)?;
+        let idle = cur.0.wrapping_sub(prev.0);
+        // (the kernel's time includes the idle time)
+        let total = cur.1.wrapping_sub(prev.1) + cur.2.wrapping_sub(prev.2);
+        if total == 0 {
+            return None;
+        }
+        Some((100.0 * (1.0 - idle as f64 / total as f64)).clamp(0.0, 100.0) as f32)
+    }
+}
+
+/// `\GPU Engine(*engtype_3D)\Utilization Percentage` through PDH.
+struct GpuCounter {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+    buf: Vec<u64>,
+    own_pid: u32,
+}
+
+// SAFETY: the PDH handles are opaque and used from the monitor thread only.
+unsafe impl Send for GpuCounter {}
+
+impl GpuCounter {
+    fn open() -> Option<Self> {
+        unsafe {
+            let mut query = PDH_HQUERY::default();
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
+                return None;
+            }
+            let mut counter = PDH_HCOUNTER::default();
+            let path = w!("\\GPU Engine(*engtype_3D)\\Utilization Percentage");
+            if PdhAddEnglishCounterW(query, path, 0, &mut counter) != 0 {
+                PdhCloseQuery(query);
+                return None;
+            }
+            // The first collection only sets the baseline.
+            PdhCollectQueryData(query);
+            Some(Self {
+                query,
+                counter,
+                buf: Vec::new(),
+                own_pid: std::process::id(),
+            })
+        }
+    }
+
+    /// The utilization of the busiest 3D engine: instances of one engine are added up and capped at
+    /// 100, this process's own use is left out, and the highest of all engines and adapters counts.
+    fn sample(&mut self) -> Option<f32> {
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            let (mut size, mut count) = (0u32, 0u32);
+            let status = PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut size,
+                &mut count,
+                None,
+            );
+            if status != PDH_MORE_DATA || size == 0 {
+                return None;
+            }
+            self.buf.resize((size as usize).div_ceil(8) + 1, 0);
+            let items = self.buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            let status = PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut size,
+                &mut count,
+                Some(items),
+            );
+            if status != 0 {
+                return None;
+            }
+            let items = std::slice::from_raw_parts(items, count as usize);
+            let own_prefix = format!("pid_{}_", self.own_pid);
+            let mut engines: Vec<(String, f64)> = Vec::new();
+            for item in items {
+                if item.FmtValue.CStatus != 0 {
+                    continue;
+                }
+                let Ok(name) = item.szName.to_string() else {
+                    continue;
+                };
+                if name.starts_with(&own_prefix) {
+                    continue;
+                }
+                // "pid_123_luid_0x.._0x.._phys_0_eng_0_engtype_3D" -> the engine "luid_..._eng_0"
+                let key = name.split_once("luid_").map_or(name.as_str(), |(_, r)| r);
+                let key = key.split("_engtype_").next().unwrap_or(key).to_owned();
+                let value = item.FmtValue.Anonymous.doubleValue;
+                match engines.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, sum)) => *sum += value,
+                    None => engines.push((key, value)),
+                }
+            }
+            Some(
+                engines
+                    .iter()
+                    .map(|(_, v)| v.min(100.0))
+                    .fold(0.0f64, f64::max) as f32,
+            )
+        }
+    }
+}
+
+impl Drop for GpuCounter {
+    fn drop(&mut self) {
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(base: Instant, secs: f64) -> Instant {
+        base + Duration::from_secs_f64(secs)
+    }
+
+    #[test]
+    fn switches_to_warp_after_sustained_gpu_load_only() {
+        let base = Instant::now();
+        let mut p = Policy::new(PolicyConfig::default(), base);
+        // Within the dwell time nothing happens.
+        assert_eq!(
+            p.evaluate(
+                t(base, 1.0),
+                RendererBackend::Gpu,
+                Some(10.0),
+                Some(20.0),
+                0
+            ),
+            None
+        );
+        // The card is busy from 6.0 s; 1.5 s later we switch.
+        assert_eq!(
+            p.evaluate(
+                t(base, 6.0),
+                RendererBackend::Gpu,
+                Some(99.0),
+                Some(20.0),
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            p.evaluate(
+                t(base, 7.0),
+                RendererBackend::Gpu,
+                Some(99.0),
+                Some(20.0),
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            p.evaluate(
+                t(base, 7.6),
+                RendererBackend::Gpu,
+                Some(99.0),
+                Some(20.0),
+                0
+            ),
+            Some(RendererBackend::Cpu)
+        );
+    }
+
+    #[test]
+    fn stays_on_gpu_when_cpu_is_busy_too() {
+        let base = Instant::now();
+        let mut p = Policy::new(PolicyConfig::default(), base);
+        for i in 0..40 {
+            let r = p.evaluate(
+                t(base, 6.0 + i as f64 * 0.5),
+                RendererBackend::Gpu,
+                Some(99.0),
+                Some(95.0),
+                0,
+            );
+            assert_eq!(r, None);
+        }
+    }
+
+    #[test]
+    fn switches_back_after_gpu_is_free_for_three_seconds() {
+        let base = Instant::now();
+        let mut p = Policy::new(PolicyConfig::default(), base);
+        assert_eq!(
+            p.evaluate(
+                t(base, 6.0),
+                RendererBackend::Cpu,
+                Some(30.0),
+                Some(40.0),
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            p.evaluate(
+                t(base, 8.9),
+                RendererBackend::Cpu,
+                Some(30.0),
+                Some(40.0),
+                0
+            ),
+            None
+        );
+        assert_eq!(
+            p.evaluate(
+                t(base, 9.1),
+                RendererBackend::Cpu,
+                Some(30.0),
+                Some(40.0),
+                0
+            ),
+            Some(RendererBackend::Gpu)
+        );
+    }
+
+    #[test]
+    fn slow_frames_trigger_and_dwell_prevents_flapping() {
+        let base = Instant::now();
+        let mut p = Policy::new(PolicyConfig::default(), base);
+        assert_eq!(
+            p.evaluate(
+                t(base, 6.0),
+                RendererBackend::Gpu,
+                Some(10.0),
+                Some(30.0),
+                3
+            ),
+            Some(RendererBackend::Cpu)
+        );
+        p.note_switch(t(base, 6.0));
+        // Right after a switch even strong signals are ignored for 5 s.
+        assert_eq!(
+            p.evaluate(t(base, 8.0), RendererBackend::Cpu, Some(0.0), Some(0.0), 0),
+            None
+        );
+        assert_eq!(
+            p.evaluate(t(base, 10.9), RendererBackend::Cpu, Some(0.0), Some(0.0), 0),
+            None
+        );
+    }
+
+    #[test]
+    fn what_is_wanted_follows_the_mode() {
+        // (the statics are shared by the tests of this process: this one is the only to touch them)
+        set_software_rendering(false);
+        set_mode(RendererMode::Auto);
+        assert!(!wanted_software());
+        set_software_rendering(true);
+        assert!(wanted_software());
+        set_mode(RendererMode::Gpu);
+        assert!(!wanted_software());
+        set_mode(RendererMode::Cpu);
+        assert!(wanted_software());
+        set_mode(RendererMode::Auto);
+        set_software_rendering(false);
+        assert!(!wanted_software());
+        // No monitor thread unless the policy was asked for.
+        assert!(!monitor_running());
+    }
+}

@@ -5,6 +5,7 @@ mod directx_devices;
 mod directx_renderer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
+pub mod hybrid;
 mod start_trace;
 
 use parking_lot::Mutex;
@@ -12,7 +13,8 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
@@ -20,10 +22,11 @@ use windows::Win32::Foundation::HWND;
 use directx_devices::{
     DirectXDevices, software_rendering_requested, try_to_recover_from_device_lost,
 };
-pub use directx_devices::{gpu_device_ms, set_software_rendering, software_rendering};
+pub use directx_devices::{gpu_device_ms, software_rendering};
 pub use directx_renderer::{D3D11Renderer, set_refresh_period};
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
+pub use hybrid::set_software_rendering;
 pub use start_trace::{mark as start_mark, mark_once as start_mark_once};
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
@@ -89,6 +92,7 @@ struct DeviceSlot {
 
 impl DeviceSlot {
     fn ready(devices: DirectXDevices) -> Arc<Self> {
+        devices.note_in_use();
         Arc::new(Self {
             devices: OnceLock::from(devices),
             early: Mutex::new(None),
@@ -121,6 +125,7 @@ impl DeviceSlot {
             None => DirectXDevices::new(),
         }
         .context("Creating DirectX devices")?;
+        made.note_in_use();
         Ok(self.devices.get_or_init(|| made))
     }
 }
@@ -131,6 +136,10 @@ pub struct D3D11Session {
     devices: Arc<DeviceSlot>,
     disable_direct_composition: bool,
     invalidate_devices: Arc<AtomicBool>,
+    /// These devices replace working ones on purpose (a move between the card and WARP): windows
+    /// keep showing their last frame until the first of the new devices is complete. False for the
+    /// devices that follow a lost one, which leave nothing to show.
+    planned: bool,
 }
 
 impl D3D11Session {
@@ -155,7 +164,13 @@ impl D3D11Session {
             devices,
             disable_direct_composition,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
+            planned: false,
         })
+    }
+
+    /// Whether this session's devices came from a planned move (see `planned`), not a lost device.
+    pub fn is_planned_switch(&self) -> bool {
+        self.planned
     }
 
     /// Whether windows need a DirectComposition presentation target.
@@ -189,7 +204,12 @@ impl D3D11Session {
 
     /// Rebuilds one window's resources using the recovered session's devices.
     pub fn recover_renderer(&self, renderer: &mut D3D11Renderer) -> Result<()> {
-        renderer.handle_device_lost(self.devices.get()?)
+        let devices = self.devices.get()?;
+        if self.planned {
+            renderer.switch_devices(devices)
+        } else {
+            renderer.handle_device_lost(devices)
+        }
     }
 
     /// True for snapshots of the same session, including after device replacement.
@@ -198,7 +218,11 @@ impl D3D11Session {
     }
 
     /// Returns a check for the frame thread. On device loss the callback receives
-    /// the replacement session snapshot to install before drawing again.
+    /// the replacement session snapshot to install before drawing again. The same check moves the
+    /// interface between the card and WARP when `hybrid` wants the other one: the devices are made
+    /// on a helper thread, and the callback gets a snapshot with [`is_planned_switch`] set.
+    ///
+    /// [`is_planned_switch`]: Self::is_planned_switch
     pub fn device_monitor(
         &self,
         on_recovered: impl Fn(&D3D11Session) + Send + 'static,
@@ -211,6 +235,12 @@ impl D3D11Session {
             .and_then(|value| value.trim().parse::<u64>().ok())
             .map(Duration::from_millis);
         let mut test_lost_at = std::time::Instant::now();
+        // The planned move: the other devices being made, and when a failed attempt may be made
+        // again.
+        let mut moving: Option<DevicesBeingMade> = None;
+        let mut retry_at: Option<Instant> = None;
+        let flip_every = hybrid::flip_every();
+        let mut flipped_at = Instant::now();
         move || {
             // (devices still being made have nothing to lose)
             let Some(devices) = graphics.devices.try_get() else {
@@ -228,6 +258,30 @@ impl D3D11Session {
             if let Err(error) = device_lost {
                 log::error!("DirectX device lost detected: {error:?}");
             } else if !(invalidated || test_lost) {
+                if flip_every.is_some_and(|every| flipped_at.elapsed() >= every) {
+                    flipped_at = Instant::now();
+                    hybrid::flip_now();
+                }
+                let software = devices.software;
+                if let Some(new_devices) =
+                    graphics.planned_move(software, &mut moving, &mut retry_at)
+                {
+                    hybrid::note_switch();
+                    log::info!(
+                        "the interface moved to the {}",
+                        if new_devices.software {
+                            "CPU (WARP)"
+                        } else {
+                            "graphics card"
+                        }
+                    );
+                    start_trace::mark("move: new devices handed to the windows");
+                    graphics.devices = DeviceSlot::ready(new_devices);
+                    graphics.planned = true;
+                    on_recovered(&graphics);
+                    start_trace::mark("move: windows told");
+                    hybrid::forget_frames();
+                }
                 return Ok(());
             }
 
@@ -237,11 +291,87 @@ impl D3D11Session {
                 DirectXDevices::new()
                     .context("Failed to recreate new DirectX devices after device lost")
             })?);
+            graphics.planned = false;
             log::info!("DirectX devices successfully recreated.");
 
             on_recovered(&graphics);
             Ok(())
         }
+    }
+
+    /// One look at the planned move: starts making the other devices when `hybrid` wants them,
+    /// and gives them when they are made and still wanted.
+    fn planned_move(
+        &self,
+        software_in_use: bool,
+        moving: &mut Option<DevicesBeingMade>,
+        retry_at: &mut Option<Instant>,
+    ) -> Option<DirectXDevices> {
+        let wanted = hybrid::wanted_software();
+        if moving.is_none() && wanted != software_in_use {
+            if retry_at.is_some_and(|at| Instant::now() < at) {
+                return None;
+            }
+            *moving = DevicesBeingMade::start(wanted);
+        }
+        if !moving.as_ref().is_some_and(DevicesBeingMade::is_finished) {
+            return None;
+        }
+        let made = moving.take()?;
+        let software = made.software;
+        let devices = match made.thread.join() {
+            Ok(Ok(devices)) => devices,
+            Ok(Err(err)) => {
+                log::warn!("the devices for the move could not be made: {err:#}");
+                *retry_at = Some(Instant::now() + Duration::from_secs(30));
+                return None;
+            }
+            Err(_) => {
+                log::warn!("the devices for the move could not be made (the thread panicked)");
+                *retry_at = Some(Instant::now() + Duration::from_secs(30));
+                return None;
+            }
+        };
+        if devices.software != software {
+            // Asked for the card's and given WARP's: there is no card to move to.
+            hybrid::note_hardware_unavailable();
+            return None;
+        }
+        // (the wish may have changed while they were made: they are dropped, and the next look
+        // starts again)
+        (devices.software == hybrid::wanted_software()).then_some(devices)
+    }
+}
+
+/// The devices of a planned move, being made on a helper thread.
+struct DevicesBeingMade {
+    thread: JoinHandle<Result<DirectXDevices>>,
+    /// Which kind they are meant to be.
+    software: bool,
+}
+
+impl DevicesBeingMade {
+    fn start(software: bool) -> Option<Self> {
+        std::thread::Builder::new()
+            .name("gpui-devices-move".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let devices = DirectXDevices::create(software);
+                log::info!(
+                    "{} devices for the move made in {:?}",
+                    if software { "WARP" } else { "hardware" },
+                    started.elapsed()
+                );
+                // (the frame thread may be parked: it takes them over now, not at its next look)
+                hybrid::notify();
+                devices
+            })
+            .ok()
+            .map(|thread| Self { thread, software })
+    }
+
+    fn is_finished(&self) -> bool {
+        self.thread.is_finished()
     }
 }
 

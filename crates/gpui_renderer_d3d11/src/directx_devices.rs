@@ -21,25 +21,21 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
-/// The application's word: draw with Microsoft's software rasterizer (WARP) from the start.
-static SOFTWARE_REQUESTED: AtomicBool = AtomicBool::new(false);
-
-/// What the devices made last are: 0 none yet, 1 hardware, 2 software.
+/// What the devices adopted last are: 0 none yet, 1 hardware, 2 software.
 static IN_USE: AtomicU8 = AtomicU8::new(0);
 
 /// How long the first hardware device took to make in this process, in ms (0: none made).
 static GPU_DEVICE_MS: AtomicU32 = AtomicU32::new(0);
 
-/// Asks for the software rasterizer (WARP) in place of the graphics card, for the devices made
-/// from now on: call it before the platform is created, and the first devices are WARP.
-pub fn set_software_rendering(on: bool) {
-    SOFTWARE_REQUESTED.store(on, Ordering::Relaxed);
+pub(crate) fn software_rendering_requested() -> bool {
+    crate::hybrid::wanted_software()
 }
 
-pub(crate) fn software_rendering_requested() -> bool {
-    SOFTWARE_REQUESTED.load(Ordering::Relaxed)
+/// 0 when no devices were taken into use yet, 1 for the card's, 2 for WARP's.
+pub(crate) fn devices_in_use() -> u8 {
+    IN_USE.load(Ordering::Relaxed)
 }
 
 /// Whether the interface draws in software: the devices in use are WARP, asked for or because no
@@ -47,7 +43,7 @@ pub(crate) fn software_rendering_requested() -> bool {
 pub fn software_rendering() -> bool {
     software_in_use(
         IN_USE.load(Ordering::Relaxed),
-        SOFTWARE_REQUESTED.load(Ordering::Relaxed),
+        crate::hybrid::wanted_software(),
     )
 }
 
@@ -99,6 +95,13 @@ type CreatedDevice = (
 );
 
 impl DirectXDevices {
+    /// These devices are the ones the interface draws with from now on (what `software_rendering`
+    /// and the backend label answer). Not done when they are made: a switch makes the next ones
+    /// beside the ones in use.
+    pub(crate) fn note_in_use(&self) {
+        IN_USE.store(if self.software { 2 } else { 1 }, Ordering::Relaxed);
+    }
+
     /// Devices on the graphics card, or on WARP when the application asked for software
     /// rendering (`set_software_rendering`) or no graphics adapter can make a Direct3D 11 device.
     pub(crate) fn new() -> Result<Self> {
@@ -154,8 +157,6 @@ impl DirectXDevices {
             }
             other => log::info!("Created {kind} device with feature level {other:?}."),
         }
-        IN_USE.store(if software { 2 } else { 1 }, Ordering::Relaxed);
-
         Ok(Self {
             adapter,
             dxgi_factory,

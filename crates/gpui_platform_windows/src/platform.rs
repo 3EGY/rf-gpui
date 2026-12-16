@@ -399,6 +399,11 @@ impl WindowsPlatform {
                     Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
                 );
             }
+            // A planned move to other devices needs neither: the windows ask for their first frame
+            // on the new devices themselves, and the old one stays on the screen meanwhile.
+            if recovered.is_planned_switch() {
+                return;
+            }
             std::thread::sleep(std::time::Duration::from_millis(200));
             unsafe {
                 SendMessageW(
@@ -409,6 +414,10 @@ impl WindowsPlatform {
                 );
             }
         });
+        // A request to move the interface to other devices wakes the frame thread, which would
+        // otherwise look at it at its next look around.
+        let demand = self.inner.windows.demand().clone();
+        gpui_renderer_d3d11::hybrid::set_waker(Arc::new(move || demand.wake()));
         *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
         self.begin_vsync_thread(device_monitor);
         Ok(())

@@ -120,6 +120,11 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+
+    /// The window still shows the frames of the devices it left (a planned move to the card or to
+    /// WARP, see `switch_devices`): its visual keeps the old swap chain as its content until the
+    /// first frame of the new devices is complete, then takes the new one.
+    commit_pending: bool,
 }
 
 /// Direct3D objects
@@ -130,7 +135,6 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     device_context1: Option<ID3D11DeviceContext1>,
-    dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
 
@@ -191,10 +195,7 @@ struct DirectComposition {
 }
 
 impl DirectXRendererDevices {
-    pub(crate) fn new(
-        directx_devices: &DirectXDevices,
-        disable_direct_composition: bool,
-    ) -> Result<Self> {
+    pub(crate) fn new(directx_devices: &DirectXDevices) -> Result<Self> {
         let DirectXDevices {
             adapter,
             dxgi_factory,
@@ -202,11 +203,6 @@ impl DirectXRendererDevices {
             device_context,
             ..
         } = directx_devices;
-        let dxgi_device = if disable_direct_composition {
-            None
-        } else {
-            Some(device.cast().context("Creating DXGI device")?)
-        };
         let annotation = device_context.cast().ok();
         let device_context1 = device_context.cast().ok();
 
@@ -216,7 +212,6 @@ impl DirectXRendererDevices {
             device: device.clone(),
             device_context: device_context.clone(),
             device_context1,
-            dxgi_device,
             annotation,
         })
     }
@@ -266,8 +261,7 @@ impl D3D11Renderer {
     ) -> Result<Self> {
         crate::start_trace::mark_once("renderer begins");
         let devices =
-            DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
-                .context("Creating DirectX devices")?;
+            DirectXRendererDevices::new(directx_devices).context("Creating DirectX devices")?;
         let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
 
         let resources =
@@ -278,7 +272,7 @@ impl D3D11Renderer {
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
         crate::start_trace::mark_once("pipelines made");
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let direct_composition = create_direct_composition(&resources, target)?;
         crate::start_trace::mark_once("renderer made");
 
         Ok(Self {
@@ -294,6 +288,7 @@ impl D3D11Renderer {
             width: 1,
             height: 1,
             skip_draws: false,
+            commit_pending: false,
         })
     }
 
@@ -453,8 +448,7 @@ impl D3D11Renderer {
         }
 
         let devices =
-            DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
-                .context("Recreating DirectX devices")?;
+            DirectXRendererDevices::new(directx_devices).context("Recreating DirectX devices")?;
         let resources = DirectXResources::new(&devices, self.width, self.height, target)
             .context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
@@ -462,7 +456,7 @@ impl D3D11Renderer {
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectXRenderPipelines")?;
 
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let direct_composition = create_direct_composition(&resources, target)?;
 
         self.atlas
             .handle_device_lost(&devices.device, &devices.device_context);
@@ -482,6 +476,81 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    /// Moves this renderer to `directx_devices`, which replace working ones on purpose (the
+    /// interface moves between the graphics card and WARP), without a flicker: everything of the
+    /// new devices is made first (a failure leaves the renderer as it was), then the window's
+    /// visual keeps showing the last frame of the old swap chain until the first frame of the
+    /// new devices has been presented and the card is done with it (`commit_new_swap_chain`, from
+    /// `draw`). A destructive recovery is the way out where the window has no visual to hold the
+    /// old frame (DirectComposition off).
+    pub(crate) fn switch_devices(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        if !self.target.uses_direct_composition() || self.direct_composition.is_none() {
+            return self.handle_device_lost(directx_devices);
+        }
+        let built = (|| -> Result<_> {
+            let devices = DirectXRendererDevices::new(directx_devices)
+                .context("Creating DirectX devices for the move")?;
+            let resources = DirectXResources::new(&devices, self.width, self.height, self.target)
+                .context("Creating DirectX resources for the move")?;
+            let globals = DirectXGlobalElements::new(&devices.device)
+                .context("Creating DirectXGlobalElements for the move")?;
+            let pipelines = DirectXRenderPipelines::new(&devices.device)
+                .context("Creating DirectXRenderPipelines for the move")?;
+            Ok((devices, resources, globals, pipelines))
+        })();
+        let (devices, resources, globals, pipelines) = match built {
+            Ok(built) => built,
+            Err(err) => {
+                log::warn!("the move to the other devices failed ({err:#}); recovering instead");
+                return self.handle_device_lost(directx_devices);
+            }
+        };
+        // The glyphs and images of the old device are not on the new one: its atlas starts empty
+        // and the forced frame that follows fills it again.
+        self.atlas
+            .handle_device_lost(&devices.device, &devices.device_context);
+        unsafe {
+            devices.device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&resources.render_target_view)),
+                resources.depth_stencil_view.as_ref(),
+            );
+            if let Some(old) = &self.devices {
+                old.device_context.OMSetRenderTargets(None, None);
+                old.device_context.ClearState();
+                old.device_context.Flush();
+            }
+        }
+        // The old swap chain is not dropped here: the visual holds it and DWM goes on showing its
+        // last frame until the visual is given the new one.
+        self.devices = Some(devices);
+        self.resources = Some(resources);
+        self.globals = globals;
+        self.pipelines = pipelines;
+        self.skip_draws = false;
+        self.commit_pending = true;
+        Ok(())
+    }
+
+    /// Gives the window's visual the swap chain of the new devices, once the frame just presented
+    /// on it is complete: before that the swap chain shows nothing, and the window would flash.
+    fn commit_new_swap_chain(&mut self) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        wait_until_idle(&devices.device, &devices.device_context);
+        let swap_chain = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.swap_chain.as_ref())
+            .context("the swap chain is missing")?;
+        self.direct_composition
+            .as_ref()
+            .context("the window has no DirectComposition visual")?
+            .set_swap_chain(swap_chain)?;
+        self.commit_pending = false;
+        crate::start_trace::mark("move: the new swap chain is shown");
+        crate::hybrid::note_commit();
+        Ok(())
+    }
+
     /// Renders and presents a scene unless drawing is paused after device recovery.
     pub fn draw(
         &mut self,
@@ -494,9 +563,16 @@ impl D3D11Renderer {
             return Ok(());
         }
         crate::start_trace::mark_once("first frame draw begins");
+        // (the frame times are read only while the policy's monitor runs)
+        let started = crate::hybrid::monitor_running().then(std::time::Instant::now);
         self.render(scene, clear_color(background_appearance))?;
         self.present()?;
         crate::start_trace::mark_once("first frame present returns");
+        if self.commit_pending {
+            self.commit_new_swap_chain()?;
+        } else if let Some(started) = started {
+            crate::hybrid::record_frame(started.elapsed());
+        }
         Ok(())
     }
 
@@ -1195,8 +1271,11 @@ impl DirectXRenderPipelines {
 }
 
 impl DirectComposition {
-    fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-        let comp_device = get_comp_device(dxgi_device)?;
+    /// Made with no device of its own: it only holds the window's visual, and a visual can be
+    /// given the swap chain of any device. A device would keep the old devices alive after the
+    /// interface moved to others.
+    fn new(hwnd: HWND) -> Result<Self> {
+        let comp_device = get_comp_device()?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
 
@@ -1499,7 +1578,6 @@ impl Drop for D3D11Renderer {
 
 /// Attaches a window's composition swap chain to the window, if it uses DirectComposition.
 fn create_direct_composition(
-    devices: &DirectXRendererDevices,
     resources: &DirectXResources,
     target: RenderTargetKind,
 ) -> Result<Option<DirectComposition>> {
@@ -1510,16 +1588,11 @@ fn create_direct_composition(
     else {
         return Ok(None);
     };
-    let dxgi_device = devices
-        .dxgi_device
-        .as_ref()
-        .context("DirectComposition needs a DXGI device")?;
     let swap_chain = resources
         .swap_chain
         .as_ref()
         .context("DirectComposition needs a swap chain")?;
-    let composition =
-        DirectComposition::new(dxgi_device, hwnd).context("Creating DirectComposition")?;
+    let composition = DirectComposition::new(hwnd).context("Creating DirectComposition")?;
     composition
         .set_swap_chain(swap_chain)
         .context("Setting swap chain for DirectComposition")?;
@@ -1535,8 +1608,44 @@ fn clear_color(background_appearance: WindowBackgroundAppearance) -> [f32; 4] {
 }
 
 #[inline]
-fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
-    Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
+fn get_comp_device() -> Result<IDCompositionDevice> {
+    Ok(unsafe { DCompositionCreateDevice(None::<&IDXGIDevice>)? })
+}
+
+/// Waits (for at most a quarter of a second) until the card has finished what was sent to it.
+fn wait_until_idle(device: &ID3D11Device, context: &ID3D11DeviceContext) {
+    use windows::Win32::Graphics::Direct3D11::{D3D11_QUERY_DESC, D3D11_QUERY_EVENT, ID3D11Query};
+    let mut query: Option<ID3D11Query> = None;
+    let desc = D3D11_QUERY_DESC {
+        Query: D3D11_QUERY_EVENT,
+        MiscFlags: 0,
+    };
+    if unsafe { device.CreateQuery(&desc, Some(&mut query)) }.is_err() {
+        return;
+    }
+    let Some(query) = query else { return };
+    unsafe { context.End(&query) };
+    unsafe { context.Flush() };
+    let started = std::time::Instant::now();
+    loop {
+        let mut done: u32 = 0;
+        let answer = unsafe {
+            context.GetData(
+                &query,
+                Some((&mut done as *mut u32).cast()),
+                std::mem::size_of::<u32>() as u32,
+                0,
+            )
+        };
+        if answer.is_ok() && done != 0 {
+            return;
+        }
+        if started.elapsed() > Duration::from_millis(250) {
+            log::warn!("the card did not finish the first frame of the move in 250 ms");
+            return;
+        }
+        std::thread::sleep(Duration::from_micros(300));
+    }
 }
 
 fn create_swap_chain_for_composition(
