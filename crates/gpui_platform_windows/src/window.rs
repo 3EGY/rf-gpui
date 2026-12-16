@@ -943,6 +943,7 @@ impl Drop for WindowsWindow {
                 return;
             }
             // SAFETY: the owner thread still has a live HWND and no dialog is using it.
+            this.leave_drag_before_closing();
             unsafe {
                 revoke_drag_drop(this.hwnd);
                 DestroyWindow(this.hwnd).log_err();
@@ -1473,6 +1474,32 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
+thread_local! {
+    /// The window the drop target helper was last told a drag entered and has not been told it
+    /// left (0: none). The helper is one for all the windows of the thread, and it is what shows
+    /// the drag's picture over our windows. A window that is destroyed with a drag over it never
+    /// gets `DragLeave` (its drop target is revoked first), so nobody told the helper, and the
+    /// picture stayed on the screen for as long as the process lived: rustyfiles issue 80, "the
+    /// file icon remains stuck on the screen" after Alt+Tab in the middle of a drag, when the
+    /// application's switcher closed under the pointer. Measured with a probe that does
+    /// `DragEnter` and then destroys the window: a visible `SysDragImage` window was left even
+    /// after the drag's objects were gone; with `DragLeave` first, none.
+    static DRAG_OVER: Cell<isize> = const { Cell::new(0) };
+}
+
+impl WindowsWindowInner {
+    /// Called before this window's drop target is revoked. If a drag is over the window, the
+    /// helper is told the drag left it, so the drag's picture is put away (see `DRAG_OVER`).
+    pub(crate) fn leave_drag_before_closing(&self) {
+        if DRAG_OVER.get() == self.hwnd.0 as isize {
+            DRAG_OVER.set(0);
+            // SAFETY: the helper belongs to this UI thread, which is the caller's.
+            unsafe { self.resources.drop_target_helper.DragLeave().log_err() };
+            crate::dnd_hint::clear_allowed();
+        }
+    }
+}
+
 #[implement(IDropTarget)]
 struct WindowsDragDropHandler(
     Rc<WindowsWindowInner>,
@@ -1578,6 +1605,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 .drop_target_helper
                 .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
                 .log_err();
+            DRAG_OVER.set(self.0.hwnd.0 as isize);
         }
         Ok(())
     }
@@ -1618,6 +1646,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         unsafe {
             self.0.resources.drop_target_helper.DragLeave().log_err();
         }
+        DRAG_OVER.set(0);
         crate::dnd_hint::clear_allowed();
         let input = PlatformInput::FileDrop(FileDropEvent::Exited);
         self.handle_drag_drop(input);
@@ -1643,6 +1672,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
                 .drop_target_helper
                 .Drop(idata_obj, &cursor_position, *pdweffect)
                 .log_err();
+            DRAG_OVER.set(0);
             ScreenToClient(self.0.hwnd, &mut cursor_position)
                 .ok()
                 .log_err();
@@ -2498,6 +2528,39 @@ mod tests {
                     "the destroyed window's drop target still holds it: {} against {}",
                     Rc::strong_count(&destroyed_only_window),
                     Rc::strong_count(&revoked_first_window),
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_window_closed_with_a_drag_over_it_tells_the_helper_the_drag_left() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |_, hwnd, _| {
+                let window = platform.window_for_test(hwnd).unwrap();
+                // A drag over another window is none of this window's business.
+                super::DRAG_OVER.set(hwnd.0 as isize + 1);
+                crate::dnd_hint::set_allowed(windows::Win32::System::Ole::DROPEFFECT(
+                    crate::dnd_hint::COPY,
+                ));
+                window.leave_drag_before_closing();
+                anyhow::ensure!(super::DRAG_OVER.get() == hwnd.0 as isize + 1);
+                anyhow::ensure!(crate::dnd_hint::allowed() == crate::dnd_hint::COPY);
+
+                super::DRAG_OVER.set(hwnd.0 as isize);
+                window.leave_drag_before_closing();
+                anyhow::ensure!(super::DRAG_OVER.get() == 0);
+                anyhow::ensure!(
+                    crate::dnd_hint::allowed()
+                        == crate::dnd_hint::COPY | crate::dnd_hint::MOVE | crate::dnd_hint::LINK
                 );
                 Ok(())
             },

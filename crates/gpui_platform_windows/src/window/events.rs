@@ -286,6 +286,9 @@ impl WindowsWindowInner {
         // `WindowsWindow::drop` returns early for a destroyed window, so the drop target is
         // revoked here, while the HWND is still valid. Otherwise it keeps this window's state
         // alive for good.
+        // A drag that is over the window is told to the drop target helper as gone first: its
+        // picture would stay on the screen otherwise (rustyfiles issue 80).
+        self.leave_drag_before_closing();
         // SAFETY: `WM_DESTROY` is delivered on the window's own thread, before the HWND goes.
         unsafe { crate::window::revoke_drag_drop(self.hwnd) };
         let callback = { self.state.callbacks.close.take() };
