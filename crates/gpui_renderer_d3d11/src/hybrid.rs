@@ -10,10 +10,13 @@
 //! keeps showing its last frame until the first frame of the new device is complete
 //! (`D3D11Renderer::switch_devices`).
 //!
-//! The load monitor (a thread that reads the GPU's 3D engines and the CPU every half second) exists
-//! only while the mode is `Auto` and the application asked for the policy with `set_auto_policy`,
-//! and it sleeps until a frame is presented once none has been for a few seconds: an idle program
-//! has no thread that wakes up for nothing.
+//! The load monitor (a thread that reads the GPU's 3D engines and the CPU every half second) is for
+//! trouble only: while the mode is `Auto` and the application asked for the policy with
+//! `set_auto_policy`, the renderers only time their frames (a few atomic operations), and the thread
+//! starts when frames turn slow (or the interface has been on WARP for a while). Opening the
+//! counters costs about 300 ms of CPU, which a healthy program must not pay at its start. The
+//! thread ends, and lets its counters go, when the interface is back on the card and has been calm
+//! for a minute or has been idle for a few seconds.
 
 use std::sync::{
     Arc,
@@ -121,7 +124,7 @@ pub fn set_mode(mode: RendererMode) {
     if MODE.swap(mode as u8, Ordering::Relaxed) != mode as u8 {
         log::info!("renderer mode set to {mode:?}");
     }
-    ensure_monitor();
+    poke_monitor();
     notify();
 }
 
@@ -209,16 +212,22 @@ pub(crate) fn fast_start_wanted() -> bool {
 pub(crate) const UPGRADE_WAIT: Duration = Duration::from_millis(300);
 
 /// Asks for the automatic policy of `Auto` mode (off until asked): the interface moves to WARP while
-/// the card is busy with something else and back when it calms down. Starts the load monitor thread,
-/// which exists only while the mode is `Auto` and this is on.
+/// the card is busy with something else and back when it calms down. Nothing runs for it until
+/// trouble shows (see the module's text); the load monitor thread exists only while the mode is
+/// `Auto` and this is on.
 pub fn set_auto_policy(on: bool) {
     AUTO_POLICY.store(on, Ordering::Relaxed);
-    ensure_monitor();
+    poke_monitor();
 }
 
-/// Whether the load monitor is running (its frame times are wanted).
+/// Whether the load monitor is running.
 pub(crate) fn monitor_running() -> bool {
     MONITOR_RUNNING.load(Ordering::Relaxed)
+}
+
+/// Whether the renderers are to time their frames: the policy is on and the mode is `Auto`.
+pub(crate) fn watching_frames() -> bool {
+    monitor_wanted()
 }
 
 /// A debug aid: every so many seconds the mode flips between `Gpu` and `Cpu`
@@ -247,19 +256,87 @@ pub(crate) fn flip_now() {
 
 static SLOW_FRAMES: AtomicU32 = AtomicU32::new(0);
 static LAST_SLOW_AT_MS: AtomicU64 = AtomicU64::new(0);
+/// When the policy last had something to do: a slow frame or a move (`now_ms`).
+static LAST_TROUBLE_MS: AtomicU64 = AtomicU64::new(0);
+/// Since when the interface has been drawn by WARP, without a break (`now_ms`, 0: it is not).
+static ON_CPU_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Slow frames are only a streak when they come within this of each other.
+const SLOW_STREAK_WINDOW_MS: u64 = 2000;
+/// On WARP for this long, the monitor is wanted to say when the card is free again. (The fast start
+/// draws its first frames on WARP for about 100 ms: that is no trouble.)
+const ON_CPU_FOR_MS: u64 = 1500;
+/// The interface must be on the card and calm for this long before the monitor ends.
+const CALM_FOR_MS: u64 = 60_000;
 
 fn now_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// Called by a renderer after a frame was drawn and presented, while the monitor runs.
+/// The length of the streak of slow frames after one more slow frame at `now`.
+fn next_slow_count(count: u32, last_slow_ms: u64, now: u64) -> u32 {
+    if count == 0 || now.saturating_sub(last_slow_ms) > SLOW_STREAK_WINDOW_MS {
+        1
+    } else {
+        count + 1
+    }
+}
+
+/// Whether the load monitor is needed now: frames are slow in a streak, or the interface has been
+/// on WARP for a while (somebody has to notice when the card is free again). With no card to go
+/// back to the monitor has nothing to do.
+fn monitor_needed(
+    slow_count: u32,
+    on_cpu_since_ms: u64,
+    now: u64,
+    hardware_unavailable: bool,
+) -> bool {
+    if hardware_unavailable {
+        return false;
+    }
+    slow_count >= PolicyConfig::default().slow_frames
+        || (on_cpu_since_ms != 0 && now.saturating_sub(on_cpu_since_ms) >= ON_CPU_FOR_MS)
+}
+
+/// Whether a running monitor has no reason left to exist: the interface is on the card and nothing
+/// has gone wrong for a minute.
+fn monitor_may_end(on_card: bool, last_trouble_ms: u64, now: u64) -> bool {
+    on_card && now.saturating_sub(last_trouble_ms) >= CALM_FOR_MS
+}
+
+/// Called by a renderer after a frame was drawn and presented, while the policy is on: counts slow
+/// frames and starts the monitor when there is trouble. A few atomic operations per frame.
 pub(crate) fn record_frame(elapsed: Duration) {
+    let now = now_ms();
     if elapsed > Policy::SLOW_FRAME {
-        SLOW_FRAMES.fetch_add(1, Ordering::Relaxed);
-        LAST_SLOW_AT_MS.store(now_ms(), Ordering::Relaxed);
+        let count = next_slow_count(
+            SLOW_FRAMES.load(Ordering::Relaxed),
+            LAST_SLOW_AT_MS.load(Ordering::Relaxed),
+            now,
+        );
+        SLOW_FRAMES.store(count, Ordering::Relaxed);
+        LAST_SLOW_AT_MS.store(now, Ordering::Relaxed);
+        LAST_TROUBLE_MS.store(now, Ordering::Relaxed);
     } else {
         SLOW_FRAMES.store(0, Ordering::Relaxed);
+    }
+    if devices_in_use() == 2 {
+        if ON_CPU_SINCE_MS.load(Ordering::Relaxed) == 0 {
+            ON_CPU_SINCE_MS.store(now, Ordering::Relaxed);
+        }
+    } else {
+        ON_CPU_SINCE_MS.store(0, Ordering::Relaxed);
+    }
+    if !MONITOR_RUNNING.load(Ordering::Relaxed)
+        && monitor_needed(
+            SLOW_FRAMES.load(Ordering::Relaxed),
+            ON_CPU_SINCE_MS.load(Ordering::Relaxed),
+            now,
+            HARDWARE_UNAVAILABLE.load(Ordering::Relaxed),
+        )
+    {
+        start_monitor();
     }
 }
 
@@ -469,16 +546,29 @@ fn monitor_wanted() -> bool {
     mode() == RendererMode::Auto && AUTO_POLICY.load(Ordering::Relaxed)
 }
 
+/// A running monitor, perhaps asleep, looks again at what is wanted.
+fn poke_monitor() {
+    if MONITOR_RUNNING.load(Ordering::Acquire) {
+        wake_monitor();
+    }
+}
+
+/// The monitor thread ends: a poke that came for it is of no use to the next one.
+fn retire_monitor() {
+    MONITOR_RUNNING.store(false, Ordering::Release);
+    *WAKE_MONITOR.lock() = false;
+}
+
 /// Starts the load monitor when the mode is `Auto` and the application asked for the policy.
-fn ensure_monitor() {
+fn start_monitor() {
     if !monitor_wanted() {
         return;
     }
     if MONITOR_RUNNING.swap(true, Ordering::AcqRel) {
-        // (running, perhaps asleep: it looks at what is wanted when it wakes)
-        wake_monitor();
         return;
     }
+    // (it has not seen a frame yet: it is not idle)
+    LAST_FRAME_MS.store(now_ms(), Ordering::SeqCst);
     let started = std::thread::Builder::new()
         .name("RendererMonitor".into())
         .spawn(monitor_main);
@@ -494,22 +584,38 @@ fn monitor_main() {
         log::warn!("the GPU utilization counter is not available; only frame times are used");
     }
     let mut cpu = CpuSampler::new();
-    let mut policy = Policy::new(PolicyConfig::default(), Instant::now());
+    // (the monitor starts because of trouble: the dwell time since a move is long over, and the
+    // first move is not to wait another 5 s)
+    let now = Instant::now();
+    let mut policy = Policy::new(
+        PolicyConfig::default(),
+        now.checked_sub(PolicyConfig::default().min_dwell)
+            .unwrap_or(now),
+    );
     loop {
         std::thread::sleep(TICK);
-        if interface_idle(now_ms(), LAST_FRAME_MS.load(Ordering::SeqCst)) && monitor_wanted() {
+        if !monitor_wanted() {
+            retire_monitor();
+            return;
+        }
+        if interface_idle(now_ms(), LAST_FRAME_MS.load(Ordering::SeqCst)) {
+            if devices_in_use() == 1 {
+                // Nothing is drawn and the card draws it: nothing to watch. The counters are let
+                // go; the first slow frames after this start the monitor again.
+                retire_monitor();
+                return;
+            }
             sleep_while_idle();
             // What was seen before the sleep says nothing about now.
             policy.forget_samples();
             continue;
         }
-        if !monitor_wanted() {
-            // (a request that comes just now starts a new thread: the flag is let go first, then
-            // the wish is looked at again)
-            MONITOR_RUNNING.store(false, Ordering::Release);
-            if monitor_wanted() && !MONITOR_RUNNING.swap(true, Ordering::AcqRel) {
-                continue;
-            }
+        if monitor_may_end(
+            devices_in_use() == 1,
+            LAST_TROUBLE_MS.load(Ordering::Relaxed),
+            now_ms(),
+        ) {
+            retire_monitor();
             return;
         }
         let now = Instant::now();
@@ -541,6 +647,7 @@ fn monitor_main() {
                 cpu_percent.map(f32::round)
             );
             policy.note_switch(now);
+            LAST_TROUBLE_MS.store(now_ms(), Ordering::Relaxed);
             AUTO_SOFTWARE.store(target == RendererBackend::Cpu, Ordering::Relaxed);
             notify();
         }
@@ -932,5 +1039,68 @@ mod tests {
         assert!(!wanted_software());
         // No monitor thread unless the policy was asked for.
         assert!(!monitor_running());
+    }
+
+    #[test]
+    fn slow_frames_make_a_streak_only_when_they_are_close() {
+        assert_eq!(next_slow_count(0, 0, 10_000), 1);
+        assert_eq!(next_slow_count(1, 10_000, 10_100), 2);
+        assert_eq!(next_slow_count(2, 10_100, 10_200), 3);
+        // (the last slow frame was long ago: the streak starts again)
+        assert_eq!(next_slow_count(2, 10_000, 12_001), 1);
+        assert_eq!(next_slow_count(2, 10_000, 12_000), 3);
+    }
+
+    #[test]
+    fn the_monitor_is_needed_for_trouble_only() {
+        // a calm interface on the card: never
+        assert!(!monitor_needed(0, 0, 100_000, false));
+        assert!(!monitor_needed(2, 0, 100_000, false));
+        // three slow frames in a row
+        assert!(monitor_needed(3, 0, 100_000, false));
+        // on WARP: not at the first frames (the fast start), after a while yes
+        assert!(!monitor_needed(0, 99_900, 100_000, false));
+        assert!(monitor_needed(0, 98_400, 100_000, false));
+        // with no card to go back to there is nothing to watch
+        assert!(!monitor_needed(5, 98_000, 100_000, true));
+    }
+
+    #[test]
+    fn the_monitor_ends_only_on_the_card_after_a_calm_minute() {
+        assert!(!monitor_may_end(true, 100_000, 130_000));
+        assert!(monitor_may_end(true, 100_000, 160_000));
+        assert!(!monitor_may_end(false, 100_000, 400_000));
+    }
+
+    #[test]
+    fn a_calm_program_never_starts_the_monitor_and_trouble_does() {
+        let _state = TEST_STATE.lock();
+        let _restore = TestMode::set(RendererMode::Auto);
+        set_mode(RendererMode::Auto);
+        set_auto_policy(true);
+        assert!(watching_frames());
+        for _ in 0..200 {
+            record_frame(Duration::from_millis(8));
+        }
+        assert!(!monitor_running(), "a thread was started for nothing");
+        // two slow frames and a fast one: no streak
+        record_frame(Duration::from_millis(80));
+        record_frame(Duration::from_millis(80));
+        record_frame(Duration::from_millis(8));
+        record_frame(Duration::from_millis(80));
+        assert!(!monitor_running());
+        for _ in 0..3 {
+            record_frame(Duration::from_millis(80));
+        }
+        assert!(monitor_running(), "slow frames did not start the monitor");
+        // turning the policy off ends it
+        set_auto_policy(false);
+        assert!(!watching_frames());
+        let until = Instant::now() + Duration::from_secs(10);
+        while monitor_running() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!monitor_running(), "the monitor did not end");
+        forget_frames();
     }
 }

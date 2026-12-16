@@ -2163,6 +2163,7 @@ dependencies = [
  "gpui_http_client",
  "gpui_platform",
  "gpui_platform_web",
+ "gpui_platform_windows",
  "gpui_refineable",
  "gpui_scheduler",
  "gpui_shared_string",

@@ -191,6 +191,9 @@ gpui_scheduler = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui_platform_windows.workspace = true
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2.workspace = true
 

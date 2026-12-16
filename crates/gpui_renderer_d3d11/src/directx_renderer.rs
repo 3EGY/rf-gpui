@@ -648,8 +648,8 @@ impl D3D11Renderer {
                 return Ok(());
             }
         }
-        // (the frame times are read only while the policy's monitor runs)
-        let started = crate::hybrid::monitor_running().then(std::time::Instant::now);
+        // (the frame times are read only while the automatic policy is on)
+        let started = crate::hybrid::watching_frames().then(std::time::Instant::now);
         self.render(scene, clear_color(background_appearance))?;
         self.present()?;
         crate::start_trace::mark_once("first frame present returns");

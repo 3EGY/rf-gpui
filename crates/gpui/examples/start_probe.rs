@@ -74,6 +74,18 @@ fn number(name: &str, default: f32) -> f32 {
 }
 
 fn main() {
+    // (the renderer's policy, for measuring what it costs the start: `GPUI_PROBE_POLICY=1` asks
+    // for the automatic one, `GPUI_PROBE_MODE=gpu` fixes the mode to the card)
+    #[cfg(target_os = "windows")]
+    {
+        use gpui_platform_windows::hybrid;
+        if std::env::var("GPUI_PROBE_POLICY").is_ok_and(|v| v == "1") {
+            hybrid::set_auto_policy(true);
+        }
+        if std::env::var("GPUI_PROBE_MODE").is_ok_and(|v| v == "gpu") {
+            hybrid::set_mode(hybrid::RendererMode::Gpu);
+        }
+    }
     application().run(|cx: &mut App| {
         let bounds = Bounds::new(
             point(
