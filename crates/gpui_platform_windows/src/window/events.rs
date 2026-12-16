@@ -283,6 +283,11 @@ impl WindowsWindowInner {
         self.destroyed.set(true);
         // Windows also destroys owned windows when their owner is destroyed.
         self.unregister();
+        // `WindowsWindow::drop` returns early for a destroyed window, so the drop target is
+        // revoked here, while the HWND is still valid. Otherwise it keeps this window's state
+        // alive for good.
+        // SAFETY: `WM_DESTROY` is delivered on the window's own thread, before the HWND goes.
+        unsafe { crate::window::revoke_drag_drop(self.hwnd) };
         let callback = { self.state.callbacks.close.take() };
         // Re-enable parent window if this was a modal dialog
         if let Some(parent_hwnd) = self.parent_hwnd {

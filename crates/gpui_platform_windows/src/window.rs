@@ -944,7 +944,7 @@ impl Drop for WindowsWindow {
             }
             // SAFETY: the owner thread still has a live HWND and no dialog is using it.
             unsafe {
-                RevokeDragDrop(this.hwnd).log_err();
+                revoke_drag_drop(this.hwnd);
                 DestroyWindow(this.hwnd).log_err();
             }
         });
@@ -2114,6 +2114,24 @@ fn get_module_handle() -> HMODULE {
     }
 }
 
+/// Revokes the window's OLE drop target. The registration holds the window's state, and through
+/// it the GPU buffers, until it is revoked, and only a live HWND can be revoked: a window that is
+/// destroyed without going through [`WindowsWindow::drop`] (an owned window goes with its owner)
+/// must do it from `WM_DESTROY`, or its state stays alive for good (about 28 MB per closed window
+/// in rustyfiles, issue 3). A window without a registration is not an error.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window of the calling thread.
+pub(crate) unsafe fn revoke_drag_drop(hwnd: HWND) {
+    // SAFETY: the caller guarantees the window is live and ours.
+    if let Err(error) = unsafe { RevokeDragDrop(hwnd) }
+        && error.code() != DRAGDROP_E_NOTREGISTERED
+    {
+        log::warn!("revoking the drop target: {error}");
+    }
+}
+
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
     let handler = WindowsDragDropHandler(window.clone(), RefCell::default());
@@ -2408,6 +2426,51 @@ mod tests {
                     anyhow::ensure!(Rc::ptr_eq(window, &registry.get(hwnd).unwrap()));
                     anyhow::ensure!(vsync.contains(hwnd));
                 }
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_window_destroyed_from_outside_lets_go_of_its_drop_target() -> anyhow::Result<()> {
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+        use windows::Win32::{System::Ole::RevokeDragDrop, UI::WindowsAndMessaging::DestroyWindow};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let mut open = async || {
+                    let options = WindowOptions {
+                        show: false,
+                        ..Default::default()
+                    };
+                    let handle = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+                    handle.update(cx, |_, window, _| window_hwnd(window))
+                };
+                let revoked_first = open().await?;
+                let destroyed_only = open().await?;
+                let revoked_first_window = platform.window_for_test(revoked_first).unwrap();
+                let destroyed_only_window = platform.window_for_test(destroyed_only).unwrap();
+                // SAFETY: Both HWNDs are live on this thread. The first window is revoked by hand
+                // before it goes, as a window closed by the application is; the second is
+                // destroyed the way an owner destroys the windows it owns.
+                unsafe {
+                    RevokeDragDrop(revoked_first).unwrap();
+                    DestroyWindow(revoked_first).unwrap();
+                    DestroyWindow(destroyed_only).unwrap();
+                }
+                // Whatever else holds a window, the drop target must not: both end alike.
+                anyhow::ensure!(
+                    Rc::strong_count(&revoked_first_window)
+                        == Rc::strong_count(&destroyed_only_window),
+                    "the destroyed window's drop target still holds it: {} against {}",
+                    Rc::strong_count(&destroyed_only_window),
+                    Rc::strong_count(&revoked_first_window),
+                );
                 Ok(())
             },
         )?
