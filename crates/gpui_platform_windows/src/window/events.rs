@@ -181,7 +181,7 @@ impl WindowsWindowInner {
             WM_MOVE => self.handle_move_msg(handle),
             WM_SIZE => self.handle_size_msg(wparam),
             WM_GPUI_REPLAY_BOUNDS => self.handle_replay_bounds(),
-            WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
+            WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(handle, lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
             WM_TIMER => self.handle_timer_msg(handle, wparam),
@@ -282,12 +282,19 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
-        let min_size = self.state.min_size?;
+    fn handle_get_min_max_info_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let mut min_size = self.state.min_size?;
         let scale_factor = self.state.scale_factor.get();
         let boarder_offset = &self.state.border_offset;
 
         unsafe {
+            // The application can lower the minimum at runtime (a compact overlay) through a
+            // window property holding `width << 16 | height` in logical pixels.
+            let over = GetPropW(handle, windows::core::w!("rustyfiles.MinSize"));
+            if !over.is_invalid() {
+                let v = over.0 as usize;
+                min_size = size(px(((v >> 16) & 0xFFFF) as f32), px((v & 0xFFFF) as f32));
+            }
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
             minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
                 + boarder_offset.width_offset.get();
