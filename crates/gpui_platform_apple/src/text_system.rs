@@ -124,6 +124,8 @@ fn fonts_in_data(bytes: Cow<'static, [u8]>) -> Result<Vec<(Handle, AddedFace)>> 
 /// Apple text system using CoreText for font shaping.
 pub struct AppleTextSystem {
     state: RwLock<AppleTextSystemState>,
+    // Cached glyph measurement and drawing need not wait for line layout.
+    sized_fonts: SizedFonts,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -158,11 +160,13 @@ struct AppleTextSystemState {
     /// The source face includes its features and fallbacks. The coordinate is clamped.
     variations: FxHashMap<(FontId, u64), FontId>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
-    /// Share sized fonts across layout, measurement and drawing. Core Text
-    /// rebuilds its glyph advance cache for every new `CTFont`.
-    sized_fonts: FxHashMap<(FontId, u32), CTFont>,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
+
+/// Share fonts across layout, measurement and drawing. Core Text rebuilds
+/// its glyph advance cache for every new `CTFont`.
+#[derive(Default)]
+struct SizedFonts(RwLock<FxHashMap<(FontId, u32), CTFont>>);
 
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
 const MAX_SIZED_FONTS: usize = 256;
@@ -182,9 +186,9 @@ impl AppleTextSystem {
                 font_ids_by_font_key: FxHashMap::default(),
                 variations: FxHashMap::default(),
                 tab_paragraph_styles: FxHashMap::default(),
-                sized_fonts: FxHashMap::default(),
                 missing_glyph_sink: None,
             }),
+            sized_fonts: SizedFonts::default(),
         }
     }
 }
@@ -366,7 +370,9 @@ impl PlatformTextSystem for AppleTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
-        self.state.write().layout_line(text, font_size, font_runs)
+        self.state
+            .write()
+            .layout_line(text, font_size, font_runs, &self.sized_fonts)
     }
 
     fn recommended_rendering_mode(
@@ -611,15 +617,9 @@ impl AppleTextSystemState {
 
 impl AppleTextSystem {
     fn raster_font(&self, params: &RenderGlyphParams) -> CTFont {
-        let key = (params.font_id, f32::from(params.font_size).to_bits());
-        if let Some(font) = self.state.read().sized_fonts.get(&key) {
-            return font.clone();
-        }
-        // Fallback faces may not have been sized by layout. Recheck under
-        // the write lock in case another thread populated the cache first.
-        self.state
-            .write()
-            .sized_font(params.font_id, params.font_size)
+        self.sized_fonts.get(params.font_id, params.font_size, || {
+            self.state.read().fonts[params.font_id.0].font.native_font()
+        })
     }
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Bounds<DevicePixels> {
@@ -742,24 +742,36 @@ impl AppleTextSystem {
     }
 }
 
-impl AppleTextSystemState {
-    fn sized_font(&mut self, font_id: FontId, size: Pixels) -> CTFont {
+impl SizedFonts {
+    fn get(&self, font_id: FontId, size: Pixels, base_font: impl FnOnce() -> CTFont) -> CTFont {
         let key = (font_id, f32::from(size).to_bits());
-        if let Some(font) = self.sized_fonts.get(&key) {
+        if let Some(font) = self.0.read().get(&key) {
             return font.clone();
         }
-        if self.sized_fonts.len() >= MAX_SIZED_FONTS {
-            self.sized_fonts.clear();
+        // Layout already holds the state lock. Never acquire it from inside
+        // the cache lock when resolving a fallback face for rasterization.
+        let base = base_font();
+        let mut fonts = self.0.write();
+        if let Some(font) = fonts.get(&key) {
+            return font.clone();
         }
-        let font = self.fonts[font_id.0]
-            .font
-            .native_font()
-            .clone_with_font_size(size.into());
-        self.sized_fonts.insert(key, font.clone());
+        if fonts.len() >= MAX_SIZED_FONTS {
+            fonts.clear();
+        }
+        let font = base.clone_with_font_size(size.into());
+        fonts.insert(key, font.clone());
         font
     }
+}
 
-    fn layout_line(&mut self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
+impl AppleTextSystemState {
+    fn layout_line(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        sized_fonts: &SizedFonts,
+    ) -> LineLayout {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
         let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
@@ -795,7 +807,7 @@ impl AppleTextSystemState {
                 } else {
                     font_size
                 };
-                let sized_font = self.sized_font(run.font_id, font_size);
+                let sized_font = sized_fonts.get(run.font_id, font_size, || font.native_font());
                 // SAFETY: the range covers this run in the attributed string.
                 unsafe {
                     string.set_attribute(cf_range, kCTFontAttributeName, &sized_font);
@@ -1281,9 +1293,9 @@ mod tests {
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
         let runs = [FontRun { font_id, len: 2 }, FontRun { font_id, len: 3 }];
         fonts.layout_line("fi fl", px(16.), &runs);
-        let first = fonts.state.read().sized_fonts.clone();
+        let first = fonts.sized_fonts.0.read().clone();
         fonts.layout_line("fi fl", px(16.), &runs);
-        let second = fonts.state.read().sized_fonts.clone();
+        let second = fonts.sized_fonts.0.read().clone();
 
         // The exact size and its `next_up()` neighbour for the second run.
         assert_eq!(first.len(), 2);
@@ -1304,7 +1316,7 @@ mod tests {
             let size = px(10. + step as f32 / 64.);
             fonts.layout_line("a", size, &[FontRun { font_id, len: 1 }]);
         }
-        assert!(fonts.state.read().sized_fonts.len() <= MAX_SIZED_FONTS);
+        assert!(fonts.sized_fonts.0.read().len() <= MAX_SIZED_FONTS);
     }
 
     #[test]
@@ -1324,17 +1336,17 @@ mod tests {
         };
         let key = (font_id, f32::from(params.font_size).to_bits());
         let bounds = fonts.glyph_raster_bounds(&params).unwrap();
-        let measured = fonts.state.read().sized_fonts[&key].clone();
+        let measured = fonts.sized_fonts.0.read()[&key].clone();
         fonts.rasterize_glyph(&params, bounds).unwrap();
         assert_eq!(
             measured.as_concrete_TypeRef(),
-            fonts.state.read().sized_fonts[&key].as_concrete_TypeRef()
+            fonts.sized_fonts.0.read()[&key].as_concrete_TypeRef()
         );
 
         // Cached bounds may outlive the sized font.
-        fonts.state.write().sized_fonts.clear();
+        fonts.sized_fonts.0.write().clear();
         fonts.rasterize_glyph(&params, bounds).unwrap();
-        assert!(fonts.state.read().sized_fonts.contains_key(&key));
+        assert!(fonts.sized_fonts.0.read().contains_key(&key));
     }
 
     #[test]
