@@ -22,7 +22,20 @@ mod window;
 mod wrapper;
 
 pub use platform::WindowsPlatform;
-pub use window::SMOOTH_SCROLL;
+pub use window::{KEEP_ACTIVE_LOOK, SMOOTH_SCROLL};
+
+/// The app's own light / dark for every window's frame and system backdrop (`None`: follow
+/// Windows). Windows made afterwards get it before they are first shown, and a change of Windows'
+/// appearance no longer overrides it; the app sets it again on windows that are already open.
+/// `Window::appearance` keeps reporting the system's appearance.
+pub fn set_frame_dark(dark: Option<bool>) {
+    let choice = match dark {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    util::FRAME_DARK.store(choice, std::sync::atomic::Ordering::Relaxed);
+}
 
 // `cfg(test)` here doesn't build `gpui_renderer_d3d11`'s headless renderer; only its features do.
 #[cfg(all(feature = "d3d11", feature = "headless-renderer"))]

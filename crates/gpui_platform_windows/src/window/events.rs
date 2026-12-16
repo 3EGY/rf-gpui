@@ -167,6 +167,15 @@ impl WindowsWindowInner {
             // press, `DefWindowProc` never sees it, so the window is never activated at all.
             // So, let's eagerly activate the window.
             WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
+            // A popup menu of the app took focus: keep the owner looking active.
+            WM_NCACTIVATE
+                if wparam.0 == 0
+                    && crate::window::KEEP_ACTIVE_LOOK
+                        .load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                // SAFETY: The message is forwarded to the window it was sent to.
+                Some(unsafe { DefWindowProcW(handle, msg, WPARAM(1), lparam) }.0)
+            }
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle),

@@ -142,6 +142,24 @@ pub(crate) fn configure_dwm_dark_mode(
     });
 }
 
+/// The light / dark the app chose for its windows' frames and backdrops, when it is not the
+/// system's: 0 the system's, 1 light, 2 dark. See [`crate::set_frame_dark`].
+pub(crate) static FRAME_DARK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a frame is dark: the app's own choice wins over the system's appearance. A light app
+/// on a dark Windows got dark menus, black before their first frame and a dark-tinted material
+/// after it.
+fn frame_is_dark(choice: u8, appearance: WindowAppearance) -> bool {
+    match choice {
+        1 => false,
+        2 => true,
+        _ => matches!(
+            appearance,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ),
+    }
+}
+
 /// Windows 10 introduced the dark frame in 1809 and renumbered its attribute in 20H1.
 fn apply_dark_mode(
     windows_build_number: u32,
@@ -154,11 +172,8 @@ fn apply_dark_mode(
         17763..18985 => DWMWINDOWATTRIBUTE(19),
         _ => return,
     };
-    let enabled = match appearance {
-        WindowAppearance::Dark | WindowAppearance::VibrantDark => true,
-        WindowAppearance::Light | WindowAppearance::VibrantLight => false,
-    };
-    set_attribute(attribute, enabled.into());
+    let choice = FRAME_DARK.load(std::sync::atomic::Ordering::Relaxed);
+    set_attribute(attribute, frame_is_dark(choice, appearance).into());
 }
 
 #[inline]
@@ -220,5 +235,24 @@ impl Drop for ComApartment {
     fn drop(&mut self) {
         // SAFETY: `new` initialized COM on this thread.
         unsafe { CoUninitialize() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_is_dark;
+    use gpui::WindowAppearance;
+
+    #[test]
+    fn the_apps_choice_of_light_or_dark_wins_over_the_systems_appearance() {
+        for system in [WindowAppearance::Light, WindowAppearance::Dark] {
+            assert!(!frame_is_dark(1, system), "light chosen");
+            assert!(frame_is_dark(2, system), "dark chosen");
+        }
+        // No choice: the system's.
+        assert!(frame_is_dark(0, WindowAppearance::Dark));
+        assert!(frame_is_dark(0, WindowAppearance::VibrantDark));
+        assert!(!frame_is_dark(0, WindowAppearance::Light));
+        assert!(!frame_is_dark(0, WindowAppearance::VibrantLight));
     }
 }

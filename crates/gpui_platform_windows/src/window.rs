@@ -227,6 +227,12 @@ struct Smooth {
 /// application's "smooth scrolling" setting.
 pub static SMOOTH_SCROLL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// While set, `WM_NCACTIVATE(FALSE)` is answered as active: when one of the app's popup menus
+/// takes focus, its owner windows keep their active look (the backdrop stays tinted, the caption
+/// stays active), as with the system's own menus.
+pub static KEEP_ACTIVE_LOOK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// A swipe's scroll running out: where the finger came down, and when the last step was made.
 struct TouchFling {
     fling: crate::touch_pan::Fling,
@@ -3421,6 +3427,29 @@ mod tests {
         assert_eq!(frame, requested.to_device_pixels(scale));
         assert_eq!(saved, WindowBounds::Fullscreen(frame.to_pixels(scale)));
         assert_eq!(restored.to_device_pixels(scale), frame);
+        Ok(())
+    }
+
+    #[test]
+    fn an_owner_keeps_its_active_look_while_a_popup_menu_has_focus() -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::WM_NCACTIVATE,
+        };
+
+        let results = with_custom_title_bar(|_, hwnd, _, platform| {
+            let inner = platform.window_for_test(hwnd).unwrap();
+            let deactivate = || inner.handle_msg(hwnd, WM_NCACTIVATE, WPARAM(0), LPARAM(0));
+            let before = deactivate();
+            super::KEEP_ACTIVE_LOOK.store(true, Ordering::Relaxed);
+            let kept = deactivate();
+            super::KEEP_ACTIVE_LOOK.store(false, Ordering::Relaxed);
+            (before, kept)
+        })?;
+        // Without the switch the message is the system's; with it, it is answered as active.
+        assert_eq!(results.0, None);
+        assert_eq!(results.1, Some(1));
         Ok(())
     }
 
