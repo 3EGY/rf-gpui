@@ -2524,6 +2524,71 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
+mod release_tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::directx_devices::DirectXDevices;
+    use std::ffi::c_void;
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+
+    unsafe extern "system" fn device_destroyed(context: *mut c_void) {
+        unsafe { &*(context as *const AtomicBool) }.store(true, Ordering::SeqCst);
+    }
+
+    /// Calls `device_destroyed` with the returned flag when `device` is destroyed (its last
+    /// reference let go).
+    fn watch_destruction(device: &ID3D11Device) -> Result<&'static AtomicBool> {
+        let flag: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let notifier: ID3DDestructionNotifier = windows::core::Interface::cast(device)?;
+        unsafe {
+            notifier.RegisterDestructionCallback(
+                Some(device_destroyed),
+                flag as *const AtomicBool as *const c_void,
+            )
+        }?;
+        Ok(flag)
+    }
+
+    fn destroyed_within(flag: &AtomicBool, wait: Duration) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < wait {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        flag.load(Ordering::SeqCst)
+    }
+
+    /// After a move nothing of the devices the window left is alive: the renderer, the atlas and
+    /// the window's visual hold no reference to them (what the interface keeps in memory after
+    /// the fast start is WARP's own, which it does not give back: see `FORK.md`).
+    #[test]
+    fn nothing_of_the_old_devices_is_alive_after_a_move() -> Result<()> {
+        let _state = crate::hybrid::TEST_STATE.lock();
+        let window = HiddenWindow::new()?;
+        let new = DirectXDevices::create(true)?;
+        let mut renderer;
+        let destroyed;
+        {
+            let old = DirectXDevices::create(true)?;
+            destroyed = watch_destruction(&old.device)?;
+            renderer = renderer_on(&window, &old)?;
+        }
+        assert!(!destroyed.load(Ordering::SeqCst));
+        renderer.switch_devices(&new)?;
+        assert!(renderer.is_waiting_to_commit());
+        renderer.commit_new_swap_chain()?;
+        assert!(
+            destroyed_within(destroyed, Duration::from_secs(2)),
+            "the old device is still alive after the move"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod move_tests {
     use super::test_support::*;
     use super::*;
