@@ -17,6 +17,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::PostMessageW,
 };
 
+use crate::demand::Demand;
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
 use crate::window::{WindowsWindowInner, is_window_presentable};
 use crate::wrapper::SafeHwnd;
@@ -26,6 +27,8 @@ use crate::wrapper::SafeHwnd;
 pub(crate) struct WindowRegistry {
     windows: RefCell<SmallVec<[(HWND, Weak<WindowsWindowInner>); 4]>>,
     vsync: Arc<VsyncWindows>,
+    /// Which vblanks get a frame, shared by the windows and the vsync thread.
+    demand: Arc<Demand>,
 }
 
 impl WindowRegistry {
@@ -36,7 +39,12 @@ impl WindowRegistry {
                 windows: RwLock::default(),
                 validation_number,
             }),
+            demand: Arc::new(Demand::new()),
         })
+    }
+
+    pub(crate) fn demand(&self) -> &Arc<Demand> {
+        &self.demand
     }
 
     pub(super) fn register(&self, window: &Rc<WindowsWindowInner>) -> anyhow::Result<()> {
@@ -120,15 +128,23 @@ impl VsyncWindows {
             .any(|window| window.handle.as_raw() == hwnd)
     }
 
+    /// Looks at which windows are presentable and tells the ones whose state changed, and asks the
+    /// presentable ones for a frame when `want_frame` is set. A window that has just become
+    /// presentable (shown, restored, uncloaked) is asked whatever `want_frame` says: what it has
+    /// pending was not drawn while it could not be seen, and nothing asks for it until then (see
+    /// `Demand::request_for`). Returns whether one did.
     pub(crate) fn request_frames(
         &self,
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
-    ) {
+        want_frame: bool,
+    ) -> bool {
+        let mut any_became_presentable = false;
         for window in self.windows.read().iter() {
             let hwnd = window.handle.as_raw();
             let presentable = is_window_presentable(hwnd);
-            if window.presentable.swap(presentable, Ordering::Relaxed) != presentable {
+            let was_presentable = window.presentable.swap(presentable, Ordering::Relaxed);
+            if was_presentable != presentable {
                 // SAFETY: The read lock keeps the HWND registered. The message carries no pointers.
                 unsafe {
                     PostMessageW(
@@ -144,6 +160,11 @@ impl VsyncWindows {
                 window.frame_signal.take();
                 continue;
             }
+            let became_presentable = !was_presentable;
+            any_became_presentable |= became_presentable;
+            if !want_frame && !became_presentable {
+                continue;
+            }
             if let Some(signal_at) = signal_at {
                 window.frame_signal.record(signal_at, signal_source);
             }
@@ -152,5 +173,6 @@ impl VsyncWindows {
                 .ok()
                 .log_err();
         }
+        any_became_presentable
     }
 }

@@ -1,6 +1,9 @@
 #![cfg(target_os = "windows")]
 
 mod clipboard;
+mod demand;
+#[cfg(test)]
+mod demand_live_test;
 mod destination_list;
 mod dialog;
 mod direct_write;

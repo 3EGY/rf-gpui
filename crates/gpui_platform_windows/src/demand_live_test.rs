@@ -1,0 +1,278 @@
+//! A real window on the real renderer, to see that frames come when they are asked for and only
+//! then (see `demand`): the first frame and every later frame its content asks for come without
+//! input from anyone, an idle window costs no paints, a hidden or minimized one draws nothing and
+//! is drawn when it is back, and an animation runs at the display's rate.
+//!
+//! The window is small, shown without being activated, and gone when the test ends.
+
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, ensure};
+use gpui::{
+    AppContext as _, Application, Bounds, Context, IntoElement, Render, Styled as _, Window,
+    WindowBounds, WindowOptions, div, px, rgb, size,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{
+        IsIconic, PostQuitMessage, SW_HIDE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+        ShowWindow,
+    },
+};
+
+use crate::{
+    WindowsPlatform,
+    demand::probe::{PAINTS, PRESENTS},
+};
+
+/// What the window shows: a colour that changes with `step`, and whether it asks for a frame
+/// after each frame it draws (an animation).
+struct Content {
+    step: u32,
+    animate: bool,
+}
+
+impl Render for Content {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        if self.animate {
+            window.request_animation_frame();
+        }
+        div()
+            .size_full()
+            .bg(rgb(0x202020 + (self.step % 200) * 0x010101))
+    }
+}
+
+fn count(counter: &AtomicU64) -> u64 {
+    counter.load(Ordering::Relaxed)
+}
+
+fn hwnd_of(window: &Window) -> HWND {
+    let RawWindowHandle::Win32(raw) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        unreachable!()
+    };
+    HWND(raw.hwnd.get() as _)
+}
+
+/// Waits until `done`, at most `limit`; how long it took.
+async fn until(
+    cx: &mut gpui::AsyncApp,
+    limit: Duration,
+    mut done: impl FnMut() -> bool,
+) -> Option<Duration> {
+    let started = Instant::now();
+    while !done() {
+        if started.elapsed() > limit {
+            return None;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(2))
+            .await;
+    }
+    Some(started.elapsed())
+}
+
+#[test]
+fn frames_come_when_asked_for_and_not_otherwise() -> anyhow::Result<()> {
+    let _desktop = WindowsPlatform::lock_desktop_for_test();
+    let platform = Rc::new(WindowsPlatform::new(false)?);
+    let report = Rc::new(RefCell::new(None));
+
+    Application::with_platform(platform).run({
+        let report = report.clone();
+        move |cx| {
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(240.), px(160.)),
+                    cx,
+                ))),
+                focus: false,
+                // A window that is not the active one is held to 30 frames a second otherwise.
+                inactive_frame_interval: None,
+                ..Default::default()
+            };
+            let window = cx.open_window(options, |_, cx| {
+                cx.new(|_| Content {
+                    step: 0,
+                    animate: false,
+                })
+            });
+            cx.spawn(async move |cx| {
+                let outcome = async {
+                    let handle = window.await.context("the window did not open")?;
+                    let hwnd = handle.update(cx, |_, window, _| hwnd_of(window))?;
+                    let update = |cx: &mut gpui::AsyncApp, animate: Option<bool>| {
+                        handle.update(cx, |view, _, cx| {
+                            view.step += 1;
+                            if let Some(animate) = animate {
+                                view.animate = animate;
+                            }
+                            cx.notify();
+                        })
+                    };
+
+                    // (a) The first frame comes by itself.
+                    until(cx, Duration::from_secs(3), || count(&PRESENTS) > 0)
+                        .await
+                        .context("the window drew no first frame")?;
+
+                    // (a) Content that arrives half a second after the window opened (a background
+                    // task, not an input) is drawn, and soon.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let before = count(&PRESENTS);
+                    update(cx, None)?;
+                    let late = until(cx, Duration::from_secs(1), || count(&PRESENTS) > before)
+                        .await
+                        .context("content that arrived after half a second was never drawn")?;
+                    println!("content that arrived after half a second: drawn {late:?} later");
+                    ensure!(
+                        late < Duration::from_millis(250),
+                        "content that arrived late took {late:?} to be drawn"
+                    );
+
+                    // ... and again, after the thread has had time to park.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1600))
+                        .await;
+                    let before = count(&PRESENTS);
+                    update(cx, None)?;
+                    let after_idle = until(cx, Duration::from_secs(1), || count(&PRESENTS) > before)
+                        .await
+                        .context("content that arrived after a long idle was never drawn")?;
+                    println!("content that arrived after a long idle: drawn {after_idle:?} later");
+                    ensure!(
+                        after_idle < Duration::from_millis(500),
+                        "content that arrived after an idle took {after_idle:?} to be drawn"
+                    );
+
+                    // (b) An idle visible window costs no paints and presents nothing.
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1600))
+                        .await;
+                    let (paints, presents) = (count(&PAINTS), count(&PRESENTS));
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1000))
+                        .await;
+                    let (paints, presents) =
+                        (count(&PAINTS) - paints, count(&PRESENTS) - presents);
+                    // A stray paint the system asks for is no periodic wake-up; a paint on every
+                    // vblank would be 60 or more.
+                    println!("idle window, one second: {paints} paints, {presents} presents");
+                    ensure!(
+                        paints <= 2 && presents <= 2,
+                        "an idle window had {paints} paints and {presents} presents in a second"
+                    );
+
+                    // (c) A hidden window asks for nothing, and is drawn when it is shown.
+                    // SAFETY: The test's own window, on the test's own UI thread.
+                    unsafe { _ = ShowWindow(hwnd, SW_HIDE) };
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    let (paints, presents) = (count(&PAINTS), count(&PRESENTS));
+                    update(cx, None)?;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(800))
+                        .await;
+                    let (paints, presents) =
+                        (count(&PAINTS) - paints, count(&PRESENTS) - presents);
+                    ensure!(
+                        paints <= 2 && presents == 0,
+                        "a hidden window had {paints} paints and {presents} presents in 0.8 s"
+                    );
+                    let before = count(&PRESENTS);
+                    // SAFETY: As above.
+                    unsafe { _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+                    until(cx, Duration::from_secs(1), || count(&PRESENTS) > before)
+                        .await
+                        .context("the window was not drawn when it was shown again")?;
+
+                    // (c) The same for a minimized window.
+                    // SAFETY: As above.
+                    unsafe { _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE) };
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    let (paints, presents) = (count(&PAINTS), count(&PRESENTS));
+                    update(cx, None)?;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(800))
+                        .await;
+                    let (paints, presents) =
+                        (count(&PAINTS) - paints, count(&PRESENTS) - presents);
+                    ensure!(
+                        paints <= 2 && presents == 0,
+                        "a minimized window had {paints} paints and {presents} presents in 0.8 s"
+                    );
+                    let before = count(&PRESENTS);
+                    // SAFETY: As above.
+                    unsafe {
+                        _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        if IsIconic(hwnd).as_bool() {
+                            _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                    };
+                    until(cx, Duration::from_secs(1), || count(&PRESENTS) > before)
+                        .await
+                        .context("the window was not drawn when it was restored")?;
+
+                    // (d) An animation runs at the display's rate: one frame per vblank.
+                    let period = crate::vsync::interval();
+                    update(cx, Some(true))?;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let started = Instant::now();
+                    let before = count(&PRESENTS);
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1000))
+                        .await;
+                    let frames = count(&PRESENTS) - before;
+                    let seconds = started.elapsed().as_secs_f64();
+                    let rate = frames as f64 / seconds;
+                    let display = 1.0 / period.as_secs_f64();
+                    log::info!("animation: {rate:.1} frames a second, display {display:.1} Hz");
+                    println!("animation: {rate:.1} frames a second, display {display:.1} Hz");
+                    ensure!(
+                        rate > display * 0.7 && rate < display * 1.1,
+                        "an animation drew {rate:.1} frames a second on a {display:.1} Hz display"
+                    );
+
+                    // ... and when it ends the frames end with it.
+                    update(cx, Some(false))?;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1800))
+                        .await;
+                    let (paints, presents) = (count(&PAINTS), count(&PRESENTS));
+                    cx.background_executor()
+                        .timer(Duration::from_millis(600))
+                        .await;
+                    let (paints, presents) =
+                        (count(&PAINTS) - paints, count(&PRESENTS) - presents);
+                    ensure!(
+                        paints <= 2 && presents <= 2,
+                        "after the animation ended: {paints} paints and {presents} presents in 0.6 s"
+                    );
+                    anyhow::Ok(())
+                }
+                .await;
+                *report.borrow_mut() = Some(outcome);
+                // SAFETY: This is the test's own UI thread.
+                unsafe { PostQuitMessage(0) };
+            })
+            .detach();
+        }
+    });
+    report.take().context("the test did not finish")?
+}

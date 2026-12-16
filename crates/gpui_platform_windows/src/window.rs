@@ -1263,6 +1263,23 @@ impl PlatformWindow for WindowsWindow {
         self.state.is_fullscreen()
     }
 
+    // Frames are demand-driven (see `demand`): the core says when this window needs one.
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        // Only the handle and the shared demand are captured: the core keeps the waker in the
+        // window's own invalidator.
+        let demand = self.inner.resources.registry.demand().clone();
+        let hwnd = self.inner.hwnd;
+        Some(Rc::new(move || demand.request_for(hwnd)))
+    }
+
+    fn schedule_frame(&self) {
+        self.inner
+            .resources
+            .registry
+            .demand()
+            .request_for(self.inner.hwnd);
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.state.callbacks.request_frame.set(Some(callback));
     }
@@ -1336,11 +1353,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) {
-        self.state
+        let _drawn = self
+            .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+        #[cfg(test)]
+        if _drawn.is_some() {
+            crate::demand::probe::PRESENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     #[cfg(feature = "test-support")]
@@ -2488,7 +2510,7 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
 /// Whether the window's contents can reach the screen: it's shown, not
 /// minimized, and not cloaked by DWM, which hides windows on other virtual
 /// desktops without changing their visible state.
-fn is_window_presentable(hwnd: HWND) -> bool {
+pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
 }
 

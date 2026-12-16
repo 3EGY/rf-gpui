@@ -1,5 +1,8 @@
 use std::{
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -23,6 +26,18 @@ static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
 const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
 
+/// The display's refresh period in microseconds (0 until a vsync provider has measured it).
+static INTERVAL_US: AtomicU64 = AtomicU64::new(0);
+
+/// The refresh period the vsync thread follows (60 Hz until it has measured one).
+#[cfg(test)]
+pub(crate) fn interval() -> Duration {
+    match INTERVAL_US.load(Ordering::Relaxed) {
+        0 => DEFAULT_VSYNC_INTERVAL,
+        us => Duration::from_micros(us),
+    }
+}
+
 pub(crate) struct VSyncProvider {
     interval: Duration,
     f: Box<dyn Fn() -> bool>,
@@ -35,6 +50,7 @@ impl VSyncProvider {
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
         let f = Box::new(|| unsafe { DwmFlush().is_ok() });
+        INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
         Self { interval, f }
     }
 

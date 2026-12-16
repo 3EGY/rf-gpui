@@ -321,6 +321,9 @@ impl WindowsWindowInner {
         }
 
         self.handle_size_change(should_resize_renderer);
+        // A window that was minimized asked for no frames (see `Demand::request_for`): back on
+        // screen, it gets one.
+        self.want_frame();
         Some(0)
     }
 
@@ -710,6 +713,7 @@ impl WindowsWindowInner {
                         // So the very next frame already moves.
                         last: std::time::Instant::now() - std::time::Duration::from_millis(12),
                     }));
+                    self.want_frame();
                 }
                 Some(0)
             }
@@ -972,7 +976,9 @@ impl WindowsWindowInner {
             smooth.remaining.y += add.y;
             smooth.position = position;
             smooth.modifiers = modifiers;
-            // The next vblank's frame plays it.
+            // The next vblank's frame plays it. Nothing invalidates the window here: that drew an
+            // extra frame between two vblanks for every notch, which the compositor then dropped.
+            self.want_frame();
             return Some(0);
         }
 
@@ -1805,6 +1811,10 @@ impl WindowsWindowInner {
         self.report_visibility();
         if wparam.0 == 1 {
             self.draw_window(handle, false);
+            // A window that was hidden asked for no frames (see `Demand::request_for`); what it
+            // has pending is drawn from here on. Asked outright: the window only becomes visible
+            // after this message, and the vsync thread skips it until it is.
+            self.resources.registry.demand().request();
         }
         None
     }
@@ -1962,12 +1972,28 @@ impl WindowsWindowInner {
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_pending.set(true);
+        self.want_frame();
         Some(0)
     }
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         self.state.direct_manipulation.on_pointer_hit_test(wparam);
         None
+    }
+
+    /// This window needs a frame (see `demand`). Nothing happens for a window that is not being
+    /// presented.
+    fn want_frame(&self) {
+        self.resources.registry.demand().request_for(self.hwnd);
+    }
+
+    /// Whether something the platform plays out frame by frame, which the core knows nothing of,
+    /// is still going: a smooth wheel scroll, a finger's fling, a touchpad gesture and its
+    /// inertia, or a forced render that was deferred.
+    fn platform_wants_frames(&self) -> bool {
+        self.state.smooth_scroll.borrow().is_some()
+            || self.state.touch_fling.borrow().is_some()
+            || self.state.force_render_pending.get()
     }
 
     #[inline]
@@ -1979,15 +2005,17 @@ impl WindowsWindowInner {
             }
             // Validate the region so a nested message pump doesn't keep
             // re-dispatching WM_PAINT for the still-invalid region in a busy
-            // loop until the in-progress draw unwinds. A presentable window is
-            // re-invalidated on each vsync (see `begin_vsync_thread`), so the
-            // deferred frame still gets drawn, at most one vsync late. A window
-            // that stops being presentable is not drawn again until it is
-            // shown, at which point the next vsync invalidates it.
+            // loop until the in-progress draw unwinds. The vsync thread invalidates a window only
+            // for a frame that was asked for (see `demand`) and that ask is used up, so ask again:
+            // the deferred frame is drawn at the next vblank. A window that stops being
+            // presentable is not drawn again until it is shown, at which point it asks itself.
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+            self.want_frame();
             return Some(0);
         };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
+        #[cfg(test)]
+        crate::demand::probe::PAINTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         self.state.direct_manipulation.update();
 
@@ -2030,6 +2058,12 @@ impl WindowsWindowInner {
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+
+        // What the platform plays out frame by frame needs the next frame asked for: the core
+        // asks only for what it knows of.
+        if self.platform_wants_frames() {
+            self.want_frame();
+        }
 
         Some(0)
     }

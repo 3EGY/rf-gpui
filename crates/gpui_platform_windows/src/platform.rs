@@ -36,6 +36,7 @@ use windows::{
 };
 
 use crate::clipboard::{read_from_clipboard, write_to_clipboard};
+use crate::demand::IDLE_TICK;
 use crate::destination_list::JumpList;
 use crate::dialog::{self, DialogOwner};
 use crate::direct_write::DirectWriteTextSystem;
@@ -396,8 +397,10 @@ impl WindowsPlatform {
     fn detach_gpu(&self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             // Not joined: the thread can be sending this thread a message. It exits after its
-            // next vsync, and drops its reference to the devices then.
+            // next vsync or tick, and drops its reference to the devices then.
             stop.store(true, Ordering::Release);
+            // A parked thread would otherwise sleep its whole tick first.
+            self.inner.windows.demand().wake();
         }
         self.inner.state.graphics.borrow_mut().take();
     }
@@ -406,6 +409,7 @@ impl WindowsPlatform {
         let stop = Arc::new(AtomicBool::new(false));
         *self.vsync_stop.borrow_mut() = Some(stop.clone());
         let all_windows = self.inner.windows.vsync_windows();
+        let demand = self.inner.windows.demand().clone();
 
         self.foreground_executor
             .background_executor()
@@ -414,6 +418,34 @@ impl WindowsPlatform {
             .spawn(move |_| async move {
                 let vsync_provider = VSyncProvider::new();
                 loop {
+                    // Frames are demand-driven (see `demand`): with nothing asked for a while the
+                    // thread stops following the vblank, so an idle window costs no wake-ups. It
+                    // still looks around every `IDLE_TICK` for a lost device and for a window that
+                    // became presentable without a message (uncloaked), and goes on to the next
+                    // vblank at once when one did or when a frame is asked for.
+                    if demand.idle() {
+                        demand.park(IDLE_TICK);
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Err(err) = device_monitor() {
+                            panic!("Device lost: {err}");
+                        }
+                        let Some(all_windows) = all_windows.upgrade() else {
+                            break;
+                        };
+                        let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+                        if all_windows.request_frames(
+                            signal_at,
+                            FrameRequestSource::LocalSchedule,
+                            false,
+                        ) {
+                            demand.request();
+                        }
+                        if !demand.wanted() {
+                            continue;
+                        }
+                    }
                     let signal_source = vsync_provider.wait_for_vsync();
                     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
                     if stop.load(Ordering::Acquire) {
@@ -425,7 +457,7 @@ impl WindowsPlatform {
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
-                    all_windows.request_frames(signal_at, signal_source);
+                    all_windows.request_frames(signal_at, signal_source, demand.take());
                 }
             })
             .detach();
@@ -1357,6 +1389,7 @@ impl Drop for WindowsPlatform {
     fn drop(&mut self) {
         if let Some(stop) = self.vsync_stop.borrow_mut().take() {
             stop.store(true, Ordering::Release);
+            self.inner.windows.demand().wake();
         }
         unsafe {
             if let Some(notification) = self.suspend_resume_notification.borrow_mut().take() {
