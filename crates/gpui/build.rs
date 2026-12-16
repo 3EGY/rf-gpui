@@ -5,7 +5,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(gles)");
 
     // `gpui_renderer_metal` generates its Metal shader header from this
-    // crate's sources and reads this directory as `DEP_GPUI_ROOT`.
+    // crate's sources and reads this directory as `DEP_RF_GPUI_ROOT`.
     let manifest_dir =
         std::env::var_os("CARGO_MANIFEST_DIR").expect("Cargo sets CARGO_MANIFEST_DIR");
     println!(
