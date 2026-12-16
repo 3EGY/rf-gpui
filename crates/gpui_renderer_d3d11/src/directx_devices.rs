@@ -5,8 +5,8 @@ use windows::Win32::{
     Foundation::HMODULE,
     Graphics::{
         Direct3D::{
-            D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+            D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
+            D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
         },
         Direct3D11::{
             D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
@@ -14,8 +14,8 @@ use windows::Win32::{
             D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
         },
         Dxgi::{
-            CreateDXGIFactory2, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-            IDXGIAdapter1, IDXGIFactory6,
+            CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG,
+            DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
         },
     },
 };
@@ -41,26 +41,63 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    /// Whether these are WARP's, Microsoft's software rasterizer.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) software: bool,
 }
 
+type CreatedDevice = (
+    IDXGIAdapter1,
+    ID3D11Device,
+    ID3D11DeviceContext,
+    D3D_FEATURE_LEVEL,
+);
+
 impl DirectXDevices {
+    /// Devices on the graphics card, or on WARP when no graphics adapter can make a Direct3D 11
+    /// device.
     pub(crate) fn new() -> Result<Self> {
+        Self::create(false)
+    }
+
+    pub(crate) fn create(software_wanted: bool) -> Result<Self> {
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
-        let (adapter, device, device_context, feature_level) =
-            get_adapter(&dxgi_factory, debug_layer_available).context("Getting DXGI adapter")?;
+
+        let mut created = None;
+        if !software_wanted {
+            match get_adapter(&dxgi_factory, debug_layer_available) {
+                Ok(hardware) => {
+                    created = Some((false, hardware));
+                }
+                Err(err) => {
+                    log::warn!(
+                        "No usable graphics adapter ({err:#}); using WARP, the software rasterizer"
+                    );
+                }
+            }
+        }
+        let (software, (adapter, device, device_context, feature_level)) = match created {
+            Some(created) => created,
+            None => (
+                true,
+                get_warp_adapter(&dxgi_factory, debug_layer_available)
+                    .context("Creating WARP device")?,
+            ),
+        };
+        let kind = if software { "WARP" } else { "hardware" };
         match feature_level {
             D3D_FEATURE_LEVEL_11_1 => {
-                log::info!("Created device with Direct3D 11.1 feature level.")
+                log::info!("Created {kind} device with Direct3D 11.1 feature level.")
             }
             D3D_FEATURE_LEVEL_11_0 => {
-                log::info!("Created device with Direct3D 11.0 feature level.")
+                log::info!("Created {kind} device with Direct3D 11.0 feature level.")
             }
             D3D_FEATURE_LEVEL_10_1 => {
-                log::info!("Created device with Direct3D 10.1 feature level.")
+                log::info!("Created {kind} device with Direct3D 10.1 feature level.")
             }
-            _ => unreachable!(),
+            other => log::info!("Created {kind} device with feature level {other:?}."),
         }
 
         Ok(Self {
@@ -68,6 +105,7 @@ impl DirectXDevices {
             dxgi_factory,
             device,
             device_context,
+            software,
         })
     }
 }
@@ -189,21 +227,21 @@ fn adapters_in_order(dxgi_factory: &IDXGIFactory6) -> Vec<IDXGIAdapter1> {
     all
 }
 
+/// The first hardware (not software) adapter, in `adapters_in_order`, that can make a usable
+/// Direct3D 11 device.
 #[inline]
-fn get_adapter(
-    dxgi_factory: &IDXGIFactory6,
-    debug_layer_available: bool,
-) -> Result<(
-    IDXGIAdapter1,
-    ID3D11Device,
-    ID3D11DeviceContext,
-    D3D_FEATURE_LEVEL,
-)> {
+fn get_adapter(dxgi_factory: &IDXGIFactory6, debug_layer_available: bool) -> Result<CreatedDevice> {
     for adapter in adapters_in_order(dxgi_factory) {
         if let Ok(desc) = unsafe { adapter.GetDesc1() } {
             let gpu_name = String::from_utf16_lossy(&desc.Description)
                 .trim_matches(char::from(0))
                 .to_string();
+            // (Windows' Basic Render Driver is listed as an adapter on some systems: it is
+            // software too, and WARP below is the one place that answers for software)
+            if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+                log::info!("Skipping software adapter: {}", gpu_name);
+                continue;
+            }
             log::info!("Using GPU: {}", gpu_name);
         }
         // Check to see whether the adapter supports Direct3D 11 and create
@@ -222,7 +260,64 @@ fn get_adapter(
         }
     }
 
-    anyhow::bail!("no adapter can create a Direct3D 11 device")
+    anyhow::bail!("no hardware adapter can create a Direct3D 11 device")
+}
+
+/// Makes the device on Microsoft's WARP software rasterizer: on the explicit WARP adapter of DXGI
+/// when that works, else `D3D11CreateDevice` with the WARP driver type, asking the device for its
+/// adapter. With no graphics adapter (a virtual machine, a remote session, a broken driver) this
+/// is what the interface draws with, in place of an error.
+fn get_warp_adapter(
+    dxgi_factory: &IDXGIFactory6,
+    debug_layer_available: bool,
+) -> Result<CreatedDevice> {
+    if let Ok(adapter) = unsafe { dxgi_factory.EnumWarpAdapter::<IDXGIAdapter1>() } {
+        let mut context: Option<ID3D11DeviceContext> = None;
+        let mut feature_level = D3D_FEATURE_LEVEL::default();
+        match get_device(
+            &adapter,
+            Some(&mut context),
+            Some(&mut feature_level),
+            debug_layer_available,
+        ) {
+            Ok(device) => {
+                log::info!("Using the WARP software rasterizer (the DXGI WARP adapter)");
+                return Ok((adapter, device, context.unwrap(), feature_level));
+            }
+            Err(err) => log::warn!("The WARP adapter could not make a device: {err:#}"),
+        }
+    }
+
+    let mut device: Option<ID3D11Device> = None;
+    let mut context: Option<ID3D11DeviceContext> = None;
+    let mut feature_level = D3D_FEATURE_LEVEL::default();
+    unsafe {
+        D3D11CreateDevice(
+            None::<&IDXGIAdapter>,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            Some(&[
+                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+            ]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            Some(&mut feature_level),
+            Some(&mut context),
+        )
+        .context("D3D11CreateDevice with the WARP driver")?;
+    }
+    let device = device.context("no WARP device")?;
+    let adapter: IDXGIAdapter1 = unsafe { device.cast::<IDXGIDevice>()?.GetAdapter()?.cast()? };
+    log::info!("Using the WARP software rasterizer (the WARP driver type)");
+    Ok((
+        adapter,
+        device,
+        context.context("no WARP device context")?,
+        feature_level,
+    ))
 }
 
 #[inline]
@@ -281,7 +376,15 @@ fn get_device(
 
 #[cfg(test)]
 mod gpu_preference_tests {
-    use super::gpu_preference_of;
+    use super::{DirectXDevices, gpu_preference_of};
+
+    #[test]
+    fn warp_devices_can_be_made_and_work() -> anyhow::Result<()> {
+        let devices = DirectXDevices::create(true)?;
+        assert!(devices.software);
+        unsafe { devices.device.GetDeviceRemovedReason() }?;
+        Ok(())
+    }
 
     #[test]
     fn the_preference_is_read_from_windows_value() {

@@ -24,7 +24,11 @@ impl D3D11HeadlessRenderer {
     /// Machines without a GPU get the WARP software adapter.
     pub fn new() -> Result<Self> {
         let devices = DirectXDevices::new().context("Creating DirectX devices")?;
-        let renderer = D3D11Renderer::new_offscreen(&devices, headless_font_rendering_params())
+        Self::with_devices(&devices)
+    }
+
+    fn with_devices(devices: &DirectXDevices) -> Result<Self> {
+        let renderer = D3D11Renderer::new_offscreen(devices, headless_font_rendering_params())
             .context("Creating headless DirectX renderer")?;
         Ok(Self {
             #[cfg(feature = "bench-support")]
@@ -315,7 +319,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "bench-support")]
     fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: gpui::Hsla) -> gpui::Quad {
         use gpui::{BorderStyle, Bounds, ContentMask, Corners, Edges, Point, Quad};
 
@@ -339,6 +342,25 @@ mod tests {
             corner_radii: Corners::default(),
             border_widths: Edges::default(),
         }
+    }
+
+    #[test]
+    fn a_scene_is_drawn_on_the_software_rasterizer() -> Result<()> {
+        let devices = DirectXDevices::create(true)?;
+        anyhow::ensure!(devices.software);
+        let mut renderer = D3D11HeadlessRenderer::with_devices(&devices)?;
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(0.0, 0.0, 16.0, 16.0, gpui::red()));
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(16, 16))?;
+        // BGRA: the quad is red, not the clear color.
+        let pixel = image.pixels()[8 * 16 + 8];
+        anyhow::ensure!(
+            pixel[2] > 200 && pixel[1] < 50 && pixel[0] < 50,
+            "pixel {pixel:?}"
+        );
+        Ok(())
     }
 
     #[test]
