@@ -357,6 +357,23 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_surface_past_the_direct3d_limit_stays_at_the_limit() -> Result<()> {
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+
+        // (`render_scene` refuses such a size; a window's resize goes straight to `try_resize`)
+        renderer.renderer.try_resize(device_size(20000, 16))?;
+        let mut desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            renderer
+                .render_target()
+                .expect("a target")
+                .GetDesc(&mut desc)
+        };
+        assert_eq!((desc.Width, desc.Height), (16384, 16));
+        Ok(())
+    }
+
     #[cfg(feature = "bench-support")]
     #[test]
     fn headless_renderer_measures_each_rendered_frame_on_the_gpu() -> Result<()> {
