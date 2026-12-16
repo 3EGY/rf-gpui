@@ -16,6 +16,7 @@ with the upstream commit, so nobody ports it twice.
 | `compat/gpui-component`: gpui-component 1.0.0 with one line changed | it built `FontFeatures` by its old public field; upstream made the field private (`FontFeatures::new`) | `compat/gpui-component/src/time/time_field.rs` |
 | A window past 16384 px keeps a surface at the limit | Direct3D 11 makes no surface larger than 16384 px a side; a larger window failed ResizeBuffers and the rebuild failed again and ended the app (rustyfiles #2394) | `crates/gpui_renderer_d3d11/src/directx_renderer.rs` (`try_resize`) |
 | A missing DXGI debug layer is no error | without Windows' optional Graphics Tools the debug interface is missing (0x887A002D); it was logged as an error and warned about again in every debug start | `crates/gpui_renderer_d3d11/src/directx_devices.rs` (`check_debug_layer_available`) |
+| The interface draws on the graphics chip the primary monitor is on | on a laptop with two chips Windows lists the discrete one first, which drew the interface at a cost, copied every frame to the other chip and had no Desktop Duplication (Discord 2026-12-14); a choice in Windows' graphics settings is still followed | `crates/gpui_renderer_d3d11/src/directx_devices.rs` (`adapters_in_order`), `Cargo.toml` (`Win32_System_Registry`) |
 
 ## Already upstream (not carried)
 
