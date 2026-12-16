@@ -506,7 +506,8 @@ impl D3D11Renderer {
 
     /// Moves this renderer to `directx_devices`, which replace working ones on purpose (the
     /// interface moves between the graphics card and WARP), without a flicker: everything of the
-    /// new devices is made first (a failure leaves the renderer as it was), then the window's
+    /// new devices is made first (a failure leaves the renderer as it was, on its old devices, and
+    /// is not an error: the window just stays), then the window's
     /// visual keeps showing the last frame of the old swap chain until the first frame of the
     /// new devices has been presented and the card is done with it (`commit_new_swap_chain`, from
     /// `draw`). A destructive recovery is the way out where the window has no visual to hold the
@@ -528,9 +529,13 @@ impl D3D11Renderer {
         })();
         let (devices, resources, globals, pipelines) = match built {
             Ok(built) => built,
+            // The renderer is as it was (nothing of it was touched) and its devices work: a move
+            // that cannot be made leaves the window on them. Recovering on the new devices
+            // instead retried for half a second and then ended the program, for a move nobody
+            // needed (out of memory for one large window, say).
             Err(err) => {
-                log::warn!("the move to the other devices failed ({err:#}); recovering instead");
-                return self.handle_device_lost(directx_devices);
+                log::warn!("the move to the other devices failed ({err:#}); the window stays");
+                return Ok(());
             }
         };
         crate::start_trace::mark("move: swap chain and pipelines made");
@@ -2352,6 +2357,106 @@ mod frame_hold_tests {
         renderer.hold_frames_for_upgrade(Duration::ZERO);
         assert!(!renderer.take_hold_ended());
         assert!(renderer.hold.is_none());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::directx_devices::DirectXDevices;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+    };
+    use windows::core::w;
+
+    /// A window that is never shown: the renderer gets a swap chain and a DirectComposition
+    /// visual for it, which is all the move needs.
+    pub(crate) struct HiddenWindow(HWND);
+
+    impl HiddenWindow {
+        pub(crate) fn new() -> Result<Self> {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    64,
+                    64,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }?;
+            Ok(Self(hwnd))
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0) }.ok();
+        }
+    }
+
+    pub(crate) fn renderer_on(
+        window: &HiddenWindow,
+        devices: &DirectXDevices,
+    ) -> Result<D3D11Renderer> {
+        D3D11Renderer::new(
+            window.0,
+            devices,
+            false,
+            FontRenderingParams {
+                gamma_ratios: [1.0; 4],
+                grayscale_enhanced_contrast: 1.0,
+                subpixel_enhanced_contrast: 0.5,
+                is_bgr: false,
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    impl D3D11Renderer {
+        /// Whether the renderer keeps the devices of a move it left until its first frame.
+        pub(crate) fn is_waiting_to_commit(&self) -> bool {
+            self.commit_pending && self.retired.is_some()
+        }
+
+        pub(crate) fn has_nothing_retired(&self) -> bool {
+            !self.commit_pending && self.retired.is_none()
+        }
+
+        /// Makes the next move fail: the surface it would need is too large for any device.
+        pub(crate) fn make_next_move_fail(&mut self) {
+            self.width = 1 << 28;
+            self.height = 1 << 28;
+        }
+    }
+}
+
+#[cfg(test)]
+mod move_tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::directx_devices::DirectXDevices;
+
+    #[test]
+    fn a_move_that_cannot_be_made_leaves_the_window_on_its_devices() -> Result<()> {
+        let _state = crate::hybrid::TEST_STATE.lock();
+        let window = HiddenWindow::new()?;
+        let old = DirectXDevices::create(true)?;
+        let new = DirectXDevices::create(true)?;
+        let mut renderer = renderer_on(&window, &old)?;
+        assert!(renderer.direct_composition.is_some());
+        renderer.make_next_move_fail();
+        renderer.switch_devices(&new)?;
+        assert!(renderer.uses_devices(&old));
+        assert!(renderer.has_nothing_retired());
+        assert!(!renderer.skip_draws);
         Ok(())
     }
 }
