@@ -728,6 +728,11 @@ impl WindowsWindowInner {
     }
 
     fn show_initially(&self) {
+        // A queued request can run after the window is gone, and Windows gives a destroyed
+        // window's handle value to the next window made (upstream issue 260).
+        if self.destroyed.get() {
+            return;
+        }
         let Some(show) = self.state.pending_show.take() else {
             return;
         };
@@ -1217,6 +1222,10 @@ impl PlatformWindow for WindowsWindow {
             .resources
             .executor
             .spawn(async move {
+                // The handle may belong to another program's window by now.
+                if this.destroyed.get() {
+                    return;
+                }
                 this.show_initially();
 
                 unsafe {
@@ -1239,10 +1248,14 @@ impl PlatformWindow for WindowsWindow {
         }
 
         let hwnd = self.inner.hwnd;
+        let this = self.inner.clone();
         self.inner
             .resources
             .executor
             .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
                 let info = FLASHWINFO {
                     cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
                     hwnd,
@@ -1297,10 +1310,14 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
         let hwnd = self.inner.hwnd;
+        let this = self.inner.clone();
         self.inner
             .resources
             .executor
             .spawn(async move {
+                if this.destroyed.get() {
+                    return;
+                }
                 unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok().log_err() };
             })
             .detach();
@@ -2719,6 +2736,54 @@ mod tests {
                     "the destroyed window's drop target still holds it: {} against {}",
                     Rc::strong_count(&destroyed_only_window),
                     Rc::strong_count(&revoked_first_window),
+                );
+                Ok(())
+            },
+        )?
+    }
+
+    #[test]
+    fn a_request_queued_for_a_destroyed_window_does_not_touch_its_handle() -> anyhow::Result<()> {
+        use gpui::{PlatformWindow, WindowBounds};
+        use std::{rc::Rc, time::Duration};
+        use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible, ShowWindow};
+
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let window = super::WindowsWindow {
+                    inner: inner.clone(),
+                };
+                // The handle stays valid here, standing for one that Windows has given to
+                // another program's window after this one was destroyed.
+                inner.destroyed.set(true);
+
+                window.activate();
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                // SAFETY: the test's HWND is live.
+                anyhow::ensure!(
+                    !unsafe { IsWindowVisible(hwnd) }.as_bool(),
+                    "activating a destroyed window showed its handle"
+                );
+
+                // SAFETY: as above; showing without activating.
+                unsafe {
+                    let _ = ShowWindow(hwnd, super::SW_SHOWNA);
+                }
+                inner.state.pending_show.take();
+                window.minimize();
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                anyhow::ensure!(
+                    !unsafe { IsIconic(hwnd) }.as_bool(),
+                    "minimizing a destroyed window minimized its handle"
                 );
                 Ok(())
             },
