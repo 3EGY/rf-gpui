@@ -9,13 +9,34 @@ pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires th
 #[cfg(feature = "d3d11")]
 pub(crate) use gpui_renderer_d3d11::D3D11Session as GraphicsSession;
 
+/// The first devices, being made on a helper thread while the rest of the start-up runs.
+#[cfg(feature = "d3d11")]
+pub(crate) use gpui_renderer_d3d11::EarlyDevices as EarlyGraphics;
+#[cfg(not(feature = "d3d11"))]
+pub(crate) enum EarlyGraphics {}
+
+/// Starts making the devices now. `None` where there is nothing to start.
+pub(crate) fn start_early_graphics() -> Option<EarlyGraphics> {
+    #[cfg(feature = "d3d11")]
+    {
+        EarlyGraphics::start()
+    }
+    #[cfg(not(feature = "d3d11"))]
+    {
+        None
+    }
+}
+
 #[cfg(not(feature = "d3d11"))]
 #[derive(Clone)]
 pub(crate) enum GraphicsSession {}
 
 #[cfg(not(feature = "d3d11"))]
 impl GraphicsSession {
-    pub(crate) fn new(_disable_direct_composition: bool) -> Result<Self> {
+    pub(crate) fn with_early_devices(
+        _early: Option<EarlyGraphics>,
+        _disable_direct_composition: bool,
+    ) -> Result<Self> {
         anyhow::bail!(WINDOWING_REQUIRES_D3D11)
     }
 

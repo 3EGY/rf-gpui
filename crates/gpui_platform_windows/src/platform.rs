@@ -42,7 +42,9 @@ use crate::dialog::{self, DialogOwner};
 use crate::direct_write::DirectWriteTextSystem;
 use crate::dispatcher::ForegroundQueue;
 use crate::display::WindowsDisplay;
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
+use crate::graphics::{
+    EarlyGraphics, GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics, start_early_graphics,
+};
 use crate::keyboard::WindowsKeyboardLayout;
 use crate::messages::{
     WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_GPU_DEVICE_LOST,
@@ -67,6 +69,10 @@ pub struct WindowsPlatform {
     initial_windowing: RefCell<Option<WindowingRequest>>,
     /// Set to stop the current `VSyncProvider` thread, which runs while windowed.
     vsync_stop: RefCell<Option<Arc<AtomicBool>>>,
+    /// The first DirectX devices, made on a helper thread while the text system and the platform
+    /// window are set up (each takes as long as a discrete card's device). Taken, and waited for,
+    /// by the first `attach_gpu`.
+    early_graphics: RefCell<Option<EarlyGraphics>>,
     // The below members will never change throughout the entire lifecycle of the app.
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -177,14 +183,16 @@ impl WindowsPlatform {
             headless || cfg!(feature = "d3d11"),
             WINDOWING_REQUIRES_D3D11
         );
-        Self::create(headless)
+        // Started before anything else: the devices are made while the rest is set up.
+        let early_graphics = (!headless).then(start_early_graphics).flatten();
+        Self::create(headless, early_graphics)
     }
 
     /// Runs the native message loop for hidden test windows without a GPU or vsync.
     #[cfg(test)]
     pub(crate) fn for_window_tests() -> Result<Self> {
         crate::reentry::outside_task_for_tests();
-        let platform = Self::create(false)?;
+        let platform = Self::create(false, None)?;
         platform
             .inner
             .state
@@ -207,7 +215,7 @@ impl WindowsPlatform {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn create(headless: bool) -> Result<Self> {
+    fn create(headless: bool, early_graphics: Option<EarlyGraphics>) -> Result<Self> {
         keep_winrt_factories_loaded()?;
         unsafe {
             OleInitialize(None).context("unable to initialize Windows OLE")?;
@@ -289,6 +297,7 @@ impl WindowsPlatform {
             window_resources,
             initial_windowing: RefCell::new(None),
             vsync_stop: RefCell::new(None),
+            early_graphics: RefCell::new(early_graphics),
             foreground_executor,
             text_system,
             suspend_resume_notification: RefCell::new(None),
@@ -364,7 +373,10 @@ impl WindowsPlatform {
     }
 
     fn attach_gpu(&self) -> Result<()> {
-        let graphics = GraphicsSession::new(self.disable_direct_composition)?;
+        let graphics = GraphicsSession::with_early_devices(
+            self.early_graphics.borrow_mut().take(),
+            self.disable_direct_composition,
+        )?;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
         let device_monitor = graphics.device_monitor(move |recovered| {

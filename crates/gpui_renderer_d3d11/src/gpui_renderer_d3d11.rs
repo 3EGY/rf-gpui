@@ -30,6 +30,43 @@ pub struct FontRenderingParams {
     pub is_bgr: bool,
 }
 
+/// The first DirectX devices, being made on a helper thread.
+///
+/// A program that starts one of these at the top of its start-up and hands it to
+/// [`D3D11Session::with_early_devices`] when it needs the devices has the device made while it sets
+/// up the rest (the text system and the platform window each take about as long as a discrete
+/// card's device, so the two used to add up). The hand-off waits for the thread, so nothing can
+/// draw before the device exists, and the thread only makes devices: it waits for nothing the
+/// starting thread holds.
+pub struct EarlyDevices(std::thread::JoinHandle<Result<DirectXDevices>>);
+
+impl EarlyDevices {
+    /// Starts making the devices. `None` when the thread cannot be started: the devices are then
+    /// made where they are asked for, as without this.
+    pub fn start() -> Option<Self> {
+        std::thread::Builder::new()
+            .name("gpui-devices".into())
+            .spawn(DirectXDevices::new)
+            .ok()
+            .map(Self)
+    }
+
+    fn finish(self) -> Result<DirectXDevices> {
+        match self.0.join() {
+            Ok(Ok(devices)) => Ok(devices),
+            // Failed, or panicked, on the helper thread: once more here, as without the helper.
+            Ok(Err(err)) => {
+                log::warn!("the early DirectX devices failed ({err:#}); trying again");
+                DirectXDevices::new()
+            }
+            Err(_) => {
+                log::warn!("the early DirectX devices panicked; trying again");
+                DirectXDevices::new()
+            }
+        }
+    }
+}
+
 /// Shared D3D11 devices for windows in one graphics session.
 #[derive(Clone)]
 pub struct D3D11Session {
@@ -41,8 +78,21 @@ pub struct D3D11Session {
 impl D3D11Session {
     /// Creates the device set shared by the windows of a platform instance.
     pub fn new(disable_direct_composition: bool) -> Result<Self> {
+        Self::with_early_devices(None, disable_direct_composition)
+    }
+
+    /// Like [`new`](Self::new), taking the devices from `early` (waiting for them) when given.
+    pub fn with_early_devices(
+        early: Option<EarlyDevices>,
+        disable_direct_composition: bool,
+    ) -> Result<Self> {
+        let devices = match early {
+            Some(early) => early.finish(),
+            None => DirectXDevices::new(),
+        }
+        .context("Creating DirectX devices")?;
         Ok(Self {
-            devices: DirectXDevices::new().context("Creating DirectX devices")?,
+            devices,
             disable_direct_composition,
             invalidate_devices: Arc::new(AtomicBool::new(false)),
         })
@@ -105,5 +155,20 @@ impl D3D11Session {
             on_recovered(&graphics);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod early_devices_tests {
+    use super::*;
+
+    #[test]
+    fn devices_made_on_a_helper_thread_come_to_the_session() -> Result<()> {
+        let early = EarlyDevices::start().expect("a thread can be started");
+        let session = D3D11Session::with_early_devices(Some(early), false)?;
+        // The hand-off waited for the thread: the device exists and works.
+        unsafe { session.devices.device.GetDeviceRemovedReason() }?;
+        assert!(session.uses_direct_composition());
+        Ok(())
     }
 }
