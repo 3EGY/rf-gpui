@@ -1,7 +1,7 @@
 //! Start-up trace marks, for finding what a program waits for before its first frame.
 //!
 //! With the environment variable `GPUI_TRACE_START` set, [`mark`] prints one line to stderr,
-//! `gpui start: <step> at <ms> ms (cpu <ms> ms, <n> Mcycles)`: the milliseconds counted from the creation of the
+//! `gpui start: <step> at <ms> ms (cpu <ms> ms, <n> Mcycles, private <n> MB)`: the milliseconds counted from the creation of the
 //! process (so the time before `main` and the loader are in it), then the CPU time the process has
 //! used so far, all its threads together, also in millions of cycles. Without the variable a mark is one atomic read and
 //! nothing else.
@@ -14,6 +14,9 @@ use std::sync::{
 use windows::Win32::{
     Foundation::FILETIME,
     System::{
+        ProcessStatus::{
+            GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+        },
         SystemInformation::GetSystemTimePreciseAsFileTime,
         Threading::{GetCurrentProcess, GetProcessTimes},
     },
@@ -94,13 +97,33 @@ fn clocks_ms() -> (f64, f64, f64) {
     )
 }
 
+/// The memory the process has committed for itself (what the task manager calls commit size), in
+/// MB.
+fn private_mb() -> f64 {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+    counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let known = unsafe {
+        GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            std::ptr::from_mut(&mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    };
+    if known.is_err() {
+        return -1.0;
+    }
+    counters.PrivateUsage as f64 / 1_048_576.0
+}
+
 /// Prints `gpui start: <step> at <ms> ms` when `GPUI_TRACE_START` is set.
 #[inline]
 pub fn mark(step: &'static str) {
     if enabled() {
         let (wall, cpu, mcycles) = clocks_ms();
-        let line =
-            format!("gpui start: {step} at {wall:.1} ms (cpu {cpu:.0} ms, {mcycles:.0} Mcycles)");
+        let line = format!(
+            "gpui start: {step} at {wall:.1} ms (cpu {cpu:.0} ms, {mcycles:.0} Mcycles, private {:.1} MB)",
+            private_mb()
+        );
         if STATE.load(Ordering::Relaxed) != 3 {
             eprintln!("{line}");
             return;

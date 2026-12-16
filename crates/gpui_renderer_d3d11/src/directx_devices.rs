@@ -157,6 +157,9 @@ impl DirectXDevices {
             }
             other => log::info!("Created {kind} device with feature level {other:?}."),
         }
+        if crate::start_trace::enabled() {
+            trace_destruction(&device, software);
+        }
         Ok(Self {
             adapter,
             dxgi_factory,
@@ -164,6 +167,24 @@ impl DirectXDevices {
             device_context,
             software,
         })
+    }
+}
+
+/// With the start trace on, a mark when `device` is destroyed (its last reference let go), to see
+/// when the devices an interface moved away from really end.
+fn trace_destruction(device: &ID3D11Device, software: bool) {
+    use std::ffi::c_void;
+    use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+    unsafe extern "system" fn destroyed(software: *mut c_void) {
+        crate::start_trace::mark(if software.is_null() {
+            "card device destroyed"
+        } else {
+            "WARP device destroyed"
+        });
+    }
+    if let Ok(notifier) = device.cast::<ID3DDestructionNotifier>() {
+        let marker = if software { 1 } else { 0 } as *const c_void;
+        unsafe { notifier.RegisterDestructionCallback(Some(destroyed), marker) }.ok();
     }
 }
 
