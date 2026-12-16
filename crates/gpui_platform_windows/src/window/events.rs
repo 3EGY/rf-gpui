@@ -1406,13 +1406,17 @@ impl WindowsWindowInner {
         let area = if crate::reentry::in_task() {
             self.state.last_control_area.get()
         } else {
-            let area = callback.take().and_then(|mut hit_test| {
-                let area = hit_test();
-                callback.set(Some(hit_test));
-                area
-            });
-            self.state.last_control_area.set(area);
-            area
+            // The answer is kept only when the callback ran: while it is running itself (a nested
+            // hit test) there is nothing to ask, and the last real answer must not be lost.
+            match callback.take() {
+                Some(mut hit_test) => {
+                    let area = hit_test();
+                    callback.set(Some(hit_test));
+                    self.state.last_control_area.set(area);
+                    area
+                }
+                None => self.state.last_control_area.get(),
+            }
         };
         let drag_area = match area {
             Some(WindowControlArea::Close) => Some(HTCLOSE as isize),
