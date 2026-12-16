@@ -760,6 +760,28 @@ struct WindowCreateContext {
 }
 
 impl WindowResources {
+    /// Moves a window onto the platform's devices when they were replaced while it was being made.
+    ///
+    /// A recovery from a lost device tells the windows that are registered. A window that is
+    /// being made at that moment (the recovery arrives while its HWND is created and its drop
+    /// target registered) is not registered yet and was given the devices of before: it kept them
+    /// for good, drawing with a device that was gone, while everything else used the new ones.
+    #[cfg(feature = "d3d11")]
+    fn follow_device_change(&self, window: &Rc<WindowsWindowInner>) {
+        let Some(WindowGraphics::D3D11(current)) = self
+            .platform
+            .upgrade()
+            .and_then(|platform| platform.current_graphics())
+        else {
+            return;
+        };
+        if window.state.renderer.borrow().is_current(&current) {
+            return;
+        }
+        log::info!("a window made while the devices were replaced moves to the new ones");
+        window.recover_with(&current);
+    }
+
     pub(crate) fn open(
         self: &Rc<Self>,
         handle: AnyWindowHandle,
@@ -936,6 +958,8 @@ impl WindowResources {
             after_placement(hwnd);
         }
         self.registry.register(&this)?;
+        #[cfg(feature = "d3d11")]
+        self.follow_device_change(&this);
 
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
@@ -2665,6 +2689,52 @@ mod tests {
                     crate::dnd_hint::allowed()
                         == crate::dnd_hint::COPY | crate::dnd_hint::MOVE | crate::dnd_hint::LINK
                 );
+                Ok(())
+            },
+        )?
+    }
+
+    #[cfg(feature = "d3d11")]
+    #[test]
+    fn a_window_made_while_the_devices_are_replaced_moves_to_the_new_ones() -> anyhow::Result<()> {
+        use crate::graphics::{GraphicsSession, WindowGraphics};
+        use gpui::{AppContext, Empty, WindowBounds, WindowOptions};
+        use std::rc::Rc;
+
+        let platform = Rc::new(crate::WindowsPlatform::new(false)?);
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, first, _| {
+                let first_window = platform.window_for_test(first).unwrap();
+                let resources = first_window.resources.clone();
+                let inner = resources.platform.upgrade().context("platform is gone")?;
+                let replaced = GraphicsSession::new(false)?;
+                // The window that is open already is on the devices of before.
+                anyhow::ensure!(!first_window.state.renderer.borrow().is_current(&replaced));
+                // The recovery lands while the next window is being made, after the platform
+                // handed out the old devices and before the window is registered.
+                resources.after_placement.set(Some(Box::new({
+                    let replaced = replaced.clone();
+                    move |_| inner.install_graphics_for_test(WindowGraphics::D3D11(replaced))
+                })));
+                let second = cx
+                    .open_window(
+                        WindowOptions {
+                            show: false,
+                            ..Default::default()
+                        },
+                        |_, cx| cx.new(|_| Empty),
+                    )
+                    .await?;
+                let hwnd = second.update(cx, |_, window, _| window_hwnd(window))?;
+                let window = platform.window_for_test(hwnd).unwrap();
+                anyhow::ensure!(
+                    window.state.renderer.borrow().is_current(&replaced),
+                    "a window made during a recovery stayed on the devices that were replaced"
+                );
+                second.update(cx, |_, window, _| window.remove_window())?;
                 Ok(())
             },
         )?

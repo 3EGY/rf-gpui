@@ -1036,6 +1036,14 @@ impl D3D11Renderer {
     pub fn mark_drawable(&mut self) {
         self.skip_draws = false;
     }
+
+    /// Whether this renderer draws with `devices` (the same COM device).
+    pub(crate) fn uses_devices(&self, devices: &DirectXDevices) -> bool {
+        use windows::core::Interface as _;
+        self.devices
+            .as_ref()
+            .is_some_and(|own| own.device.as_raw() == devices.device.as_raw())
+    }
 }
 
 impl DirectXResources {

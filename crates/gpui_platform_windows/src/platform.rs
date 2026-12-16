@@ -1349,6 +1349,18 @@ impl WindowsPlatformInner {
         Some(1)
     }
 
+    /// The graphics the next window is made with: the devices of the moment.
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn current_graphics(&self) -> Option<WindowGraphics> {
+        self.state.graphics.borrow().clone()
+    }
+
+    /// Installs graphics as a finished recovery does, without telling the windows.
+    #[cfg(test)]
+    pub(crate) fn install_graphics_for_test(&self, graphics: WindowGraphics) {
+        *self.state.graphics.borrow_mut() = Some(graphics);
+    }
+
     #[cfg(feature = "d3d11")]
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };

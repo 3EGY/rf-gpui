@@ -103,6 +103,12 @@ impl D3D11Session {
         !self.disable_direct_composition
     }
 
+    /// Whether `renderer` draws with this session's devices, that is, was not made (or left
+    /// behind) by a replacement of the devices.
+    pub fn renderer_is_current(&self, renderer: &D3D11Renderer) -> bool {
+        renderer.uses_devices(&self.devices)
+    }
+
     /// Creates the renderer for a window with the platform's font preferences.
     pub fn create_renderer(
         &self,

@@ -1964,6 +1964,12 @@ impl WindowsWindowInner {
         let graphics = lparam.0 as *const GraphicsSession;
         // The sender keeps the graphics handle alive for the synchronous message.
         let graphics = unsafe { &*graphics };
+        self.recover_with(graphics)
+    }
+
+    /// Moves this window's renderer onto the devices of `graphics`.
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn recover_with(&self, graphics: &GraphicsSession) -> Option<isize> {
         let Some(result) = self.state.renderer.borrow_mut().recover(graphics) else {
             return Some(0);
         };

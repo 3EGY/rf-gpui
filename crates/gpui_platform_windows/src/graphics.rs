@@ -103,6 +103,17 @@ impl GraphicsRenderer {
         }
     }
 
+    /// Whether this renderer draws with `session`'s devices: false for a window that was made
+    /// while the devices were being replaced.
+    #[cfg(feature = "d3d11")]
+    pub(crate) fn is_current(&self, session: &GraphicsSession) -> bool {
+        match self {
+            Self::D3D11(renderer) => session.renderer_is_current(renderer),
+            #[cfg(test)]
+            Self::Unrendered => true,
+        }
+    }
+
     pub(crate) fn mark_drawable(&mut self) {
         match *self {
             #[cfg(feature = "d3d11")]
