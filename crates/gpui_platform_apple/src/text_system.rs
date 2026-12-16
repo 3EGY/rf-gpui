@@ -620,8 +620,18 @@ impl AppleTextSystemState {
             font_kit::canvas::RasterizationOptions::GrayscaleAa,
         )?);
 
-        // Expand the bounds by 1 pixel on each side to give CG room for anti-aliasing.
-        Ok(bounds.dilate(DevicePixels(1)))
+        // Give CG room for anti-aliasing with 1 pixel on the top, right and bottom.
+        //
+        // font-kit measures the glyph in the font loaded at a base size and scales it, but
+        // `rasterize_glyph` draws with a size-specific font. SF's optical size follows the point
+        // size, so at large sizes round letters reach past the left edge of the scaled box. The
+        // overshoot grows with the font size, so pad the left side in proportion to it.
+        let left =
+            ((f32::from(params.font_size) * 0.03 * params.scale_factor).ceil() as i32).clamp(1, 5);
+        Ok(Bounds {
+            origin: bounds.origin - point(DevicePixels(left), DevicePixels(1)),
+            size: bounds.size + size(DevicePixels(left + 1), DevicePixels(2)),
+        })
     }
 
     fn rasterize_glyph(
@@ -1112,7 +1122,10 @@ mod tests {
     use crate::AppleTextSystem;
     use core_foundation::base::TCFType;
     use core_text::font::CTFontNameSpecifier;
-    use gpui::{FontFallbacks, FontRun, FontWeight, PlatformTextSystem, font, px};
+    use gpui::{
+        Bounds, DevicePixels, FontFallbacks, FontRun, FontWeight, PlatformTextSystem,
+        RenderGlyphParams, font, point, px, size,
+    };
     use std::{borrow::Cow, sync::Arc};
 
     #[test]
@@ -1287,5 +1300,61 @@ mod tests {
             fonts.layout_line("a", size, &[FontRun { font_id, len: 1 }]);
         }
         assert!(fonts.0.read().sized_fonts.len() <= MAX_SIZED_FONTS);
+    }
+
+    #[test]
+    fn test_round_glyphs_are_not_cut_on_the_left_at_large_sizes() {
+        let fonts = AppleTextSystem::new();
+        let scale_factor = 2.;
+        // A render in a box far wider than the glyph needs shows all of its ink.
+        let extra_left = 8;
+        for (weight, ch) in [(FontWeight::NORMAL, 'o'), (FontWeight::BOLD, '0')] {
+            let mut system_font = font(".SystemUIFont");
+            system_font.weight = weight;
+            let font_id = fonts.font_id(&system_font).unwrap();
+            let glyph_id = fonts.glyph_for_char(font_id, ch).unwrap();
+            for font_size in [30., 48.] {
+                let label = format!("{ch:?} at {font_size} px, weight {weight:?}");
+                let params = RenderGlyphParams {
+                    font_id,
+                    glyph_id,
+                    font_size: px(font_size),
+                    subpixel_variant: point(0, 0),
+                    scale_factor,
+                    is_emoji: false,
+                    subpixel_rendering: false,
+                    dilation: 0,
+                };
+                let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+                let (bitmap_size, bitmap) = fonts.rasterize_glyph(&params, bounds).unwrap();
+                let wide = Bounds {
+                    origin: point(bounds.origin.x - DevicePixels(extra_left), bounds.origin.y),
+                    size: size(
+                        bounds.size.width + DevicePixels(extra_left),
+                        bounds.size.height,
+                    ),
+                };
+                let (wide_size, wide_bitmap) = fonts.rasterize_glyph(&params, wide).unwrap();
+
+                let width = bitmap_size.width.0 as usize;
+                let wide_width = wide_size.width.0 as usize;
+                assert_eq!(wide_width, width + extra_left as usize, "{label}");
+                for (row, wide_row) in bitmap
+                    .chunks_exact(width)
+                    .zip(wide_bitmap.chunks_exact(wide_width))
+                {
+                    let (outside, inside) = wide_row.split_at(extra_left as usize);
+                    assert!(
+                        outside.iter().all(|&alpha| alpha == 0),
+                        "{label}: ink falls left of the raster bounds"
+                    );
+                    // The same pixels at the same place also show the glyph didn't move.
+                    assert_eq!(
+                        row, inside,
+                        "{label}: the glyph differs from the wide render"
+                    );
+                }
+            }
+        }
     }
 }
