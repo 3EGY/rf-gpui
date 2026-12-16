@@ -1245,20 +1245,25 @@ impl WindowsWindowInner {
         if activated {
             this.state.last_reported_modifiers.set(None);
             this.state.last_reported_capslock.set(None);
-
-            if let Some(mut func) = this.state.callbacks.input.take() {
-                let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: current_modifiers(),
-                    capslock: current_capslock(),
-                });
-                func(input);
-                this.state.callbacks.input.set(Some(func));
-            }
         }
 
         self.resources
             .executor
             .spawn(async move {
+                // The modifiers are told from this task, not from the window procedure: Windows
+                // sends `WM_ACTIVATE` synchronously from inside `SetForegroundWindow`, and an
+                // application that brings its new window forward while it updates the app has the
+                // app borrowed then. The event could not be dispatched ("RefCell already
+                // borrowed ... dispatching input") and was lost, at every window an already
+                // running process opened for a second start.
+                if activated && let Some(mut func) = this.state.callbacks.input.take() {
+                    let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                        modifiers: current_modifiers(),
+                        capslock: current_capslock(),
+                    });
+                    func(input);
+                    this.state.callbacks.input.set(Some(func));
+                }
                 this.state.a11y.update_window_focus(activated);
                 if let Some(mut func) = this.state.callbacks.active_status_change.take() {
                     func(activated);
