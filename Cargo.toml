@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["compat"]
 members = [
     "crates/bench_metrics",
     "crates/gpui",

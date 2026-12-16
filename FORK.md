@@ -1,0 +1,21 @@
+# rf-gpui: rustyfiles' fork of GPUI
+
+A fork of `zed-industries/gpui` (branch `rf` on top of upstream `main`, started at bcff3921, version 0.3.0).
+rustyfiles patches every `gpui*` crate by path (or git) to this repository; `origin` stays upstream, so
+`git fetch origin && git rebase origin/main` brings upstream's work in.
+
+Every change we carry is one commit and one row here: what it does, why (the rustyfiles issue or the
+measurement), and where. A change that upstream already has is not carried; it is listed at the end
+with the upstream commit, so nobody ports it twice.
+
+## What we carry
+
+| Change | Why | Where |
+|---|---|---|
+| The link name is `rf_gpui` | gpui-kit 1.0 names `gpui-fast` as an optional dependency, which also links `gpui`; Cargo refuses two crates with one link name even when one is unused | `crates/gpui/Cargo.toml`, `build.rs`, `gpui_renderer_metal/build.rs` |
+| `compat/gpui-component`: gpui-component 1.0.0 with one line changed | it built `FontFeatures` by its old public field; upstream made the field private (`FontFeatures::new`) | `compat/gpui-component/src/time/time_field.rs` |
+
+## Already upstream (not carried)
+
+| Change of the old fork | Upstream |
+|---|---|
