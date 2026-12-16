@@ -16,7 +16,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
-use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+use directx_devices::{
+    DirectXDevices, software_rendering_requested, try_to_recover_from_device_lost,
+};
+pub use directx_devices::{gpu_device_ms, set_software_rendering, software_rendering};
 pub use directx_renderer::{D3D11Renderer, set_refresh_period};
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
@@ -53,7 +56,9 @@ impl EarlyDevices {
 
     fn finish(self) -> Result<DirectXDevices> {
         match self.0.join() {
-            Ok(Ok(devices)) => Ok(devices),
+            // (a request for software rendering that came after the thread started)
+            Ok(Ok(devices)) if devices.software || !software_rendering_requested() => Ok(devices),
+            Ok(Ok(_)) => DirectXDevices::new(),
             // Failed, or panicked, on the helper thread: once more here, as without the helper.
             Ok(Err(err)) => {
                 log::warn!("the early DirectX devices failed ({err:#}); trying again");

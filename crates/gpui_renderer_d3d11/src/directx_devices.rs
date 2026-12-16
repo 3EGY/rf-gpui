@@ -21,6 +21,52 @@ use windows::Win32::{
 };
 use windows::core::Interface;
 
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+
+/// The application's word: draw with Microsoft's software rasterizer (WARP) from the start.
+static SOFTWARE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// What the devices made last are: 0 none yet, 1 hardware, 2 software.
+static IN_USE: AtomicU8 = AtomicU8::new(0);
+
+/// How long the first hardware device took to make in this process, in ms (0: none made).
+static GPU_DEVICE_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for the software rasterizer (WARP) in place of the graphics card, for the devices made
+/// from now on: call it before the platform is created, and the first devices are WARP.
+pub fn set_software_rendering(on: bool) {
+    SOFTWARE_REQUESTED.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn software_rendering_requested() -> bool {
+    SOFTWARE_REQUESTED.load(Ordering::Relaxed)
+}
+
+/// Whether the interface draws in software: the devices in use are WARP, asked for or because no
+/// graphics adapter could make a Direct3D 11 device. Before any device exists, what was asked for.
+pub fn software_rendering() -> bool {
+    software_in_use(
+        IN_USE.load(Ordering::Relaxed),
+        SOFTWARE_REQUESTED.load(Ordering::Relaxed),
+    )
+}
+
+/// What `IN_USE` and the request say together: the devices in use win, the request answers
+/// before there are any.
+fn software_in_use(in_use: u8, requested: bool) -> bool {
+    match in_use {
+        1 => false,
+        2 => true,
+        _ => requested,
+    }
+}
+
+/// How long the graphics card's device took to make at this start, in ms, for an application that
+/// wants to remember it. `None` until a hardware device was made, and where none can be.
+pub fn gpu_device_ms() -> Option<u32> {
+    Some(GPU_DEVICE_MS.load(Ordering::Relaxed)).filter(|ms| *ms > 0)
+}
+
 pub(crate) fn try_to_recover_from_device_lost<T>(mut f: impl FnMut() -> Result<T>) -> Result<T> {
     (0..5)
         .map(|i| {
@@ -42,7 +88,6 @@ pub(crate) struct DirectXDevices {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     /// Whether these are WARP's, Microsoft's software rasterizer.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) software: bool,
 }
 
@@ -54,10 +99,10 @@ type CreatedDevice = (
 );
 
 impl DirectXDevices {
-    /// Devices on the graphics card, or on WARP when no graphics adapter can make a Direct3D 11
-    /// device.
+    /// Devices on the graphics card, or on WARP when the application asked for software
+    /// rendering (`set_software_rendering`) or no graphics adapter can make a Direct3D 11 device.
     pub(crate) fn new() -> Result<Self> {
-        Self::create(false)
+        Self::create(software_rendering_requested())
     }
 
     pub(crate) fn create(software_wanted: bool) -> Result<Self> {
@@ -67,8 +112,17 @@ impl DirectXDevices {
 
         let mut created = None;
         if !software_wanted {
+            let started = std::time::Instant::now();
             match get_adapter(&dxgi_factory, debug_layer_available) {
                 Ok(hardware) => {
+                    // (first one only: what an application remembers is the start's)
+                    let took = (started.elapsed().as_millis() as u32).max(1);
+                    _ = GPU_DEVICE_MS.compare_exchange(
+                        0,
+                        took,
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    );
                     created = Some((false, hardware));
                 }
                 Err(err) => {
@@ -99,6 +153,7 @@ impl DirectXDevices {
             }
             other => log::info!("Created {kind} device with feature level {other:?}."),
         }
+        IN_USE.store(if software { 2 } else { 1 }, Ordering::Relaxed);
 
         Ok(Self {
             adapter,
@@ -383,6 +438,37 @@ mod gpu_preference_tests {
         let devices = DirectXDevices::create(true)?;
         assert!(devices.software);
         unsafe { devices.device.GetDeviceRemovedReason() }?;
+        Ok(())
+    }
+
+    #[test]
+    fn hardware_devices_are_not_software_and_their_time_is_noted() -> anyhow::Result<()> {
+        // (a machine with no usable adapter falls back to WARP: nothing to see then)
+        let devices = DirectXDevices::create(false)?;
+        if !devices.software {
+            assert!(super::gpu_device_ms().is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_devices_in_use_decide_whether_it_is_software() {
+        // Nothing made yet: what was asked for.
+        assert!(!super::software_in_use(0, false));
+        assert!(super::software_in_use(0, true));
+        // Hardware devices stay hardware, whatever is asked for later; WARP stays WARP when no
+        // adapter could make a device, though nobody asked for it.
+        assert!(!super::software_in_use(1, true));
+        assert!(super::software_in_use(2, false));
+    }
+
+    #[test]
+    fn hardware_devices_note_the_time_they_took() -> anyhow::Result<()> {
+        // (a machine with no usable adapter falls back to WARP: nothing to see then)
+        let devices = DirectXDevices::create(false)?;
+        if !devices.software {
+            assert!(super::gpu_device_ms().is_some());
+        }
         Ok(())
     }
 

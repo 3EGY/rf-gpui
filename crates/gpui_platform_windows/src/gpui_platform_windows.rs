@@ -43,6 +43,43 @@ pub fn set_frame_dark(dark: Option<bool>) {
     util::FRAME_DARK.store(choice, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Asks for software rendering: the interface is drawn by Microsoft's software rasterizer (WARP)
+/// in place of the graphics card. Call it before the platform is created, and the first devices
+/// are WARP; later it only governs the devices made after a lost one.
+pub fn set_software_rendering(on: bool) {
+    #[cfg(feature = "d3d11")]
+    gpui_renderer_d3d11::set_software_rendering(on);
+    #[cfg(not(feature = "d3d11"))]
+    let _ = on;
+}
+
+/// Whether the interface is drawn in software now: asked for with [`set_software_rendering`], or
+/// because no graphics adapter could make a Direct3D 11 device. Before the devices exist, what was
+/// asked for.
+pub fn software_rendering() -> bool {
+    #[cfg(feature = "d3d11")]
+    {
+        gpui_renderer_d3d11::software_rendering()
+    }
+    #[cfg(not(feature = "d3d11"))]
+    {
+        false
+    }
+}
+
+/// How long the graphics card's device took to make at this start, in milliseconds, for an
+/// application that wants to remember it. `None` until one was made, and where none can be.
+pub fn gpu_device_ms() -> Option<u32> {
+    #[cfg(feature = "d3d11")]
+    {
+        gpui_renderer_d3d11::gpu_device_ms()
+    }
+    #[cfg(not(feature = "d3d11"))]
+    {
+        None
+    }
+}
+
 // `cfg(test)` here doesn't build `gpui_renderer_d3d11`'s headless renderer; only its features do.
 #[cfg(all(feature = "d3d11", feature = "headless-renderer"))]
 pub use gpui_renderer_d3d11::D3D11HeadlessRenderer;
