@@ -2596,7 +2596,15 @@ impl Window {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
                     .log_err()
-                    .unwrap_or(DispatchEventResult::default())
+                    // An event that could not be dispatched at all (the app is borrowed at that
+                    // moment: "RefCell already borrowed" in the log) was handled by no one. The
+                    // default result says it was, and a platform layer that acts on what the
+                    // app leaves alone (a click on a caption button, rustyfiles issue 31) then
+                    // swallowed the click.
+                    .unwrap_or(DispatchEventResult {
+                        propagate: true,
+                        default_prevented: false,
+                    })
             })
         });
         platform_window.on_hit_test_window_control({
