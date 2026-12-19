@@ -150,6 +150,10 @@ pub(crate) struct TaffyLayoutEngine {
     absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// 3Efiles: this window keeps a left-to-right layout while the others are right to left (`Window::keep_left_to_right`).
+    pub(crate) left_to_right: bool,
+    /// 3Efiles: the width a parent's children are mirrored across, kept for the frame (see `mirror_width`).
+    mirror_widths: FxHashMap<LayoutId, f32>,
 }
 
 /// Where a node ended up in window coordinates, computed from its ancestors' layouts.
@@ -212,6 +216,8 @@ impl TaffyLayoutEngine {
             absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            left_to_right: false,
+            mirror_widths: FxHashMap::default(),
         }
     }
 
@@ -222,6 +228,7 @@ impl TaffyLayoutEngine {
         self.contexts.clear();
         self.cache = LayoutCache::default();
         self.absolute_layouts.clear();
+        self.mirror_widths.clear();
         self.computed_layouts.clear();
     }
 
@@ -249,6 +256,7 @@ impl TaffyLayoutEngine {
         self.cache
             .evict_unrequested(&mut self.taffy, &mut self.contexts);
         self.absolute_layouts.clear();
+        self.mirror_widths.clear();
         self.computed_layouts.clear();
     }
 
@@ -661,6 +669,34 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
+    /// 3Efiles: whether a node is mirrored in a right-to-left layout: all but an absolutely positioned one with a left or
+    /// right offset of its own, which keeps its physical place, as in CSS (see rtl.rs).
+    fn mirrors(&self, id: LayoutId) -> bool {
+        let Ok(style) = self.taffy.style(id.into()) else { return true };
+        !(style.position == taffy::style::Position::Absolute && (!style.inset.left.is_auto() || !style.inset.right.is_auto()))
+    }
+
+    /// 3Efiles: the width a parent's children are mirrored across: its own, or that of its content when the content is wider
+    /// (a row that scrolls sideways), so what scrolls stays where the scrolling reaches it. Taffy's content size is not built
+    /// here (its `content_size` feature is off), so the content's right edge is read from the children themselves.
+    fn mirror_width(&mut self, parent: LayoutId) -> f32 {
+        if let Some(width) = self.mirror_widths.get(&parent) {
+            return *width;
+        }
+        let layout = self.taffy.layout(parent.into()).expect(EXPECT_MESSAGE);
+        let (own, end) = (layout.size.width, layout.padding.right + layout.border.right);
+        let mut content: f32 = 0.;
+        if let Ok(children) = self.taffy.children(parent.into()) {
+            for child in children {
+                let Ok(child_layout) = self.taffy.layout(child) else { continue };
+                content = content.max(child_layout.location.x + child_layout.size.width);
+            }
+        }
+        let width = own.max(content + end);
+        self.mirror_widths.insert(parent, width);
+        width
+    }
+
     pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         self.absolute_layout(id, scale_factor).bounds
     }
@@ -675,9 +711,15 @@ impl TaffyLayoutEngine {
         let layout_size = Size::from(layout.size);
         let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
+                let mut location = layout_location;
+                // 3Efiles: right to left, the child stands mirrored inside its parent (see rtl.rs)
+                if crate::layout_rtl() && !self.left_to_right && self.mirrors(id) {
+                    let across = self.mirror_width(parent_id.into());
+                    location.x = crate::rtl::mirrored_x(location.x, layout_size.width, across);
+                }
                 self.absolute_layout(parent_id.into(), scale_factor)
                     .outer_origin
-                    + layout_location
+                    + location
             }
             None => layout_location,
         };

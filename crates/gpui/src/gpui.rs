@@ -55,6 +55,7 @@ mod interactive;
 mod key_dispatch;
 mod keymap;
 mod path;
+mod rtl;
 mod platform;
 mod platform_scheduler;
 mod scene;
@@ -163,6 +164,8 @@ pub use element::{
 pub use elements::surface;
 #[doc(hidden)]
 pub use elements::{__hash_text_macro_location_unstable_do_not_use, InteractiveTextState};
+// 3Efiles: right-to-left layout for Arabic, Hebrew and Persian (rtl.rs)
+pub use rtl::{layout_rtl, mirrored_text_align, set_layout_rtl};
 pub use elements::{
     Anchored, AnchoredFitMode, AnchoredPositionMode, AnchoredState, Animation, AnimationElement,
     AnimationExt, Canvas, ContainerQuery, Deferred, DeferredScrollToItem, Div, DivFrameState,

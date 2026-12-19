@@ -936,6 +936,56 @@ impl WindowTextSystem {
         }
     }
 
+    /// 3Efiles: `text` with the spaces where its right-to-left paragraphs' lines end turned into `\n` (see `rtl::rtl_breaks`).
+    fn cut_rtl_paragraphs(&self, text: SharedString, font_size: Pixels, runs: &[TextRun], wrap: Pixels) -> SharedString {
+        // the fonts of the text, by byte range, to shape any piece of it with
+        let mut spans: Vec<(usize, usize, FontId)> = Vec::new();
+        let mut at = 0;
+        for run in runs.iter().filter(|run| run.len > 0) {
+            spans.push((at, at + run.len, self.resolve_font(&run.font)));
+            at += run.len;
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        let mut changed = false;
+        let mut para_start = 0;
+        for para in text.split('\n') {
+            let base = para_start;
+            para_start += para.len() + 1;
+            if !para.chars().any(crate::rtl::is_rtl_char) {
+                continue;
+            }
+            let breaks = crate::rtl::rtl_breaks(para, f32::from(wrap), |range| {
+                let (start, end) = (base + range.start, base + range.end);
+                let mut font_runs: Vec<FontRun> = Vec::new();
+                for &(s, e, font_id) in &spans {
+                    let (s, e) = (s.max(start), e.min(end));
+                    if s >= e {
+                        continue;
+                    }
+                    match font_runs.last_mut() {
+                        Some(last) if last.font_id == font_id => last.len += e - s,
+                        _ => font_runs.push(FontRun { len: e - s, font_id }),
+                    }
+                }
+                if font_runs.is_empty() {
+                    return 0.;
+                }
+                let piece = SharedString::from(text[start..end].to_string());
+                f32::from(self.line_layout_cache.layout_line(piece, font_size, &font_runs, None).width)
+            });
+            for b in breaks {
+                bytes[base + b] = b'\n';
+                changed = true;
+            }
+        }
+        if changed {
+            // only ASCII spaces were replaced by ASCII line feeds: still UTF-8
+            SharedString::from(String::from_utf8(bytes).unwrap_or_else(|_| text.to_string()))
+        } else {
+            text
+        }
+    }
+
     /// Shape a multi line string of text, at the given font_size, for painting to the screen.
     /// Subsets of the text can be styled independently with the `runs` parameter.
     /// If `wrap_width` is provided, the line breaks will be adjusted to fit within the given width.
@@ -951,6 +1001,15 @@ impl WindowTextSystem {
         if line_clamp == Some(0) {
             return Ok(SmallVec::new());
         }
+        // 3Efiles: a paragraph holding right-to-left text is cut into lines here, in reading order, by turning the spaces where
+        // its lines end into line breaks (one byte for one, so every index into the text stays as it was), and its lines are not
+        // wrapped again below. GPUI's own wrapping goes by glyph x positions, which in an Arabic run do not follow the reading
+        // order, so a long Arabic name's lines could come out with its end first (rustyfiles issue 3462).
+        let rtl_cut = wrap_width.is_some() && text.chars().any(crate::rtl::is_rtl_char);
+        let text = match wrap_width {
+            Some(wrap) if rtl_cut => self.cut_rtl_paragraphs(text, font_size, runs, wrap),
+            _ => text,
+        };
         let mut runs = runs.iter().filter(|run| run.len > 0).cloned().peekable();
         let mut font_runs = self.font_runs_buffer.take();
 
@@ -1010,9 +1069,10 @@ impl WindowTextSystem {
                 run_start += run_len_within_line;
             }
 
+            let line_wrap = if rtl_cut && line_text.chars().any(crate::rtl::is_rtl_char) { None } else { wrap_width };
             let layout = self
                 .line_layout_cache
-                .layout_wrapped_line(&line_text, font_size, &font_runs, wrap_width, remaining);
+                .layout_wrapped_line(&line_text, font_size, &font_runs, line_wrap, remaining);
             remaining = remaining.map(|rows| rows - layout.row_count());
 
             lines.push(WrappedLine {

@@ -906,10 +906,10 @@ impl TextLayout {
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
-        element_state.placement = Some(TextPlacement {
-            bounds,
-            align: window.text_style().text_align,
-        });
+        // 3Efiles: in a right-to-left layout text aligned to one side goes to the other (rtl.rs)
+        let align = window.text_style().text_align;
+        let align = if window.is_layout_rtl() { crate::mirrored_text_align(align) } else { align };
+        element_state.placement = Some(TextPlacement { bounds, align });
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
