@@ -501,11 +501,19 @@ impl TaffyLayoutEngine {
             self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
         }
 
+        // 3Efiles: laid out now (a list's row is laid out after its parent was), the node can change the width its parent's
+        // children are mirrored across, so that width is measured again (see `mirror_width`)
+        if let Some(parent) = self.taffy.parent(id.0) {
+            self.mirror_widths.remove(&LayoutId::from(parent));
+        }
+
         if !self.computed_layouts.insert(id) {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
                 self.absolute_layouts.remove(&id);
+                // 3Efiles: the width this node's children are mirrored across is measured again too (see `mirror_width`)
+                self.mirror_widths.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
