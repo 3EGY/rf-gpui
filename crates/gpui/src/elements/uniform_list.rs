@@ -492,7 +492,14 @@ impl Element for UniformList {
                                 AvailableSpace::Definite(available_width),
                                 AvailableSpace::Definite(longest_item_size.height),
                             );
-                            item.layout_as_root(available_space, window, cx);
+                            let item_size = item.layout_as_root(available_space, window, cx);
+                            // 3Efiles: each row is laid out on its own, so the mirroring of the layout does not reach it: right to
+                            // left, a row narrower than the list stands at the list's right end, under a header that does
+                            let item_origin = if window.is_layout_rtl() && item_size.width < padded_bounds.size.width {
+                                item_origin + point(padded_bounds.size.width - item_size.width, Pixels::ZERO)
+                            } else {
+                                item_origin
+                            };
                             item.prepaint_at(item_origin, window, cx);
                             frame_state.items.push(item);
                         }
