@@ -150,6 +150,8 @@ pub(crate) struct TaffyLayoutEngine {
     absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// This window keeps a left-to-right layout while the others are right to left (`Window::keep_left_to_right`).
+    pub(crate) left_to_right: bool,
 }
 
 /// Where a node ended up in window coordinates, computed from its ancestors' layouts.
@@ -227,6 +229,7 @@ impl TaffyLayoutEngine {
             absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            left_to_right: false,
         }
     }
 
@@ -711,16 +714,37 @@ impl TaffyLayoutEngine {
         }
     }
 
+    /// Whether a node is mirrored in a right-to-left layout: all but an absolutely positioned one with a `left` or `right`
+    /// offset of its own, which keeps its physical place, as in CSS (see `rtl.rs`).
+    fn mirrors(&self, id: LayoutId) -> bool {
+        let Ok(style) = self.taffy.style(id.into()) else {
+            return true;
+        };
+        !(style.position == taffy::style::Position::Absolute
+            && (!style.inset.left.is_auto() || !style.inset.right.is_auto()))
+    }
+
     fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
         if let Some(layout) = self.absolute_layouts.get(&id) {
             return *layout;
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = Point::from(layout.location);
+        let mut layout_location = Point::from(layout.location);
         let layout_size = Size::from(layout.size);
         let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
+                // Right to left, the child stands mirrored inside its parent (see `rtl.rs`)
+                if crate::layout_rtl() && !self.left_to_right && self.mirrors(id) {
+                    let across = self
+                        .taffy
+                        .layout(parent_id)
+                        .expect(EXPECT_MESSAGE)
+                        .size
+                        .width;
+                    layout_location.x =
+                        crate::rtl::mirrored_x(layout_location.x, layout_size.width, across);
+                }
                 self.absolute_layout(parent_id.into(), scale_factor)
                     .outer_origin
                     + layout_location
@@ -1419,6 +1443,57 @@ mod tests {
             _: &mut App,
         ) {
         }
+    }
+
+    /// Right to left, the children of a row stand mirrored inside it (the first at the right), and an absolutely positioned
+    /// element with a left offset keeps its physical place.
+    #[crate::test]
+    fn a_right_to_left_layout_mirrors_a_row(cx: &mut TestAppContext) {
+        let row = || {
+            frame(|_| {
+                div()
+                    .w(px(800.))
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .h(px(10.))
+                            .debug_selector(|| "first".into()),
+                    )
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(10.))
+                            .debug_selector(|| "second".into()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(30.))
+                            .w(px(10.))
+                            .h(px(10.))
+                            .debug_selector(|| "caret".into()),
+                    )
+                    .into_any_element()
+            })
+        };
+        let x_of = |window: &Window| {
+            let x = |name: &str| {
+                window
+                    .rendered_frame
+                    .debug_bounds
+                    .get(name)
+                    .map(|b| f32::from(b.origin.x))
+            };
+            (x("first"), x("second"), x("caret"))
+        };
+        crate::set_layout_rtl(true);
+        let seen = assert_frames_match_uncached_with(cx, vec![row()], |_| {}, x_of);
+        assert_eq!(seen[0][0], (Some(700.), Some(500.), Some(30.)));
+        crate::set_layout_rtl(false);
+        let ltr = assert_frames_match_uncached_with(cx, vec![row()], |_| {}, x_of);
+        assert_eq!(ltr[0][0], (Some(0.), Some(100.), Some(30.)));
     }
 
     #[crate::test]

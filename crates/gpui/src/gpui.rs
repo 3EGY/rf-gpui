@@ -57,6 +57,7 @@ mod keymap;
 mod path;
 mod platform;
 mod platform_scheduler;
+mod rtl;
 mod scene;
 mod shared_uri;
 mod spring;
@@ -300,6 +301,7 @@ pub use profiler::{
     record_frame_event,
 };
 pub use refineable::{Cascade, CascadeSlot, IsEmpty, Refineable};
+pub use rtl::{layout_rtl, mirrored_text_align, set_layout_rtl};
 pub use scene::{
     BorderStyle, ContentMask, DrawOrder, HitboxId, MonochromeSprite, NativeViewId, PaddedBool32,
     PaintNativeView, PaintSurface, PaintedPath, PathPaint, PolychromeSprite, Primitive,

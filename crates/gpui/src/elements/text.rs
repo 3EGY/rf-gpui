@@ -906,9 +906,15 @@ impl TextLayout {
             .as_mut()
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
+        let align = window.text_style().text_align;
         element_state.placement = Some(TextPlacement {
             bounds,
-            align: window.text_style().text_align,
+            // In a right-to-left layout text aligned to one side is drawn at the other (`rtl.rs`)
+            align: if window.is_layout_rtl() {
+                crate::mirrored_text_align(align)
+            } else {
+                align
+            },
         });
     }
 
