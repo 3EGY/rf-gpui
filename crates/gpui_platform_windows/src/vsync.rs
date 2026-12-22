@@ -17,10 +17,11 @@ use windows::Win32::{
 
 static QPC_TICKS_PER_SECOND: LazyLock<u64> = LazyLock::new(|| {
     let mut frequency = 0;
-    // On systems that run Windows XP or later, the function will always succeed and
-    // will thus never return zero.
-    unsafe { QueryPerformanceFrequency(&mut frequency).unwrap() };
-    frequency as u64
+    // SAFETY: The output pointer is valid for the duration of the call.
+    if unsafe { QueryPerformanceFrequency(&mut frequency) }.is_err() {
+        return 0;
+    }
+    frequency.try_into().unwrap_or_default()
 });
 
 const VSYNC_INTERVAL_THRESHOLD: Duration = Duration::from_millis(1);
@@ -67,9 +68,18 @@ fn recent_vblank(
 }
 
 pub(crate) struct VSyncProvider {
-    interval: Duration,
+    interval: std::cell::Cell<Duration>,
+    /// When the refresh period was last asked of DWM.
+    asked: std::cell::Cell<Instant>,
     f: Box<dyn Fn() -> bool>,
 }
+
+/// How often the refresh period is asked again. With Windows' Dynamic Refresh Rate the display
+/// changes its rate on its own (60 Hz at rest, 120 or more while something moves); a period
+/// measured once at start was kept for good, and the frame waits that follow it (the vblank
+/// fallback here, the renderer's present wait) ran on a rate the display no longer had
+/// (rustyfiles issue 4594).
+const REASK_EVERY: Duration = Duration::from_millis(500);
 
 impl VSyncProvider {
     pub(crate) fn new() -> Self {
@@ -78,13 +88,31 @@ impl VSyncProvider {
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
         let f = Box::new(|| unsafe { DwmFlush().is_ok() });
-        INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
-        #[cfg(feature = "d3d11")]
-        gpui_renderer_d3d11::set_refresh_period(interval);
-        Self { interval, f }
+        publish(interval);
+        Self {
+            interval: std::cell::Cell::new(interval),
+            asked: std::cell::Cell::new(Instant::now()),
+            f,
+        }
+    }
+
+    /// Asks DWM for the refresh period again when [`REASK_EVERY`] has passed, and publishes it
+    /// when it changed.
+    fn refresh_period(&self) {
+        if self.asked.get().elapsed() < REASK_EVERY {
+            return;
+        }
+        self.asked.set(Instant::now());
+        if let Ok(now) = get_dwm_interval()
+            && now != self.interval.get()
+        {
+            self.interval.set(now);
+            publish(now);
+        }
     }
 
     pub(crate) fn wait_for_vsync(&self) -> FrameRequestSource {
+        self.refresh_period();
         let vsync_start = Instant::now();
         let wait_succeeded = (self.f)();
         let elapsed = vsync_start.elapsed();
@@ -97,7 +125,7 @@ impl VSyncProvider {
         // but it shouldn't happen often.
         if !wait_succeeded || elapsed < VSYNC_INTERVAL_THRESHOLD {
             log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
-            std::thread::sleep(self.interval);
+            std::thread::sleep(self.interval.get());
             FrameRequestSource::LocalSchedule
         } else {
             LAST_VSYNC_NS.store(ORIGIN.elapsed().as_nanos().max(1) as u64, Ordering::Release);
@@ -106,39 +134,95 @@ impl VSyncProvider {
     }
 }
 
+/// Makes `interval` the period the vsync clock and the renderer follow.
+fn publish(interval: Duration) {
+    INTERVAL_US.store(interval.as_micros().max(1) as u64, Ordering::Relaxed);
+    #[cfg(feature = "d3d11")]
+    gpui_renderer_d3d11::set_refresh_period(interval);
+}
+
 fn get_dwm_interval() -> Result<Duration> {
     let mut timing_info = DWM_TIMING_INFO {
         cbSize: std::mem::size_of::<DWM_TIMING_INFO>() as u32,
         ..Default::default()
     };
     unsafe { DwmGetCompositionTimingInfo(HWND::default(), &mut timing_info) }?;
-    let interval = retrieve_duration(timing_info.qpcRefreshPeriod, *QPC_TICKS_PER_SECOND);
-    // Check for interval values that are impossibly low. A 29 microsecond
-    // interval was seen (from a qpcRefreshPeriod of 60).
-    if interval < VSYNC_INTERVAL_THRESHOLD {
-        Ok(retrieve_duration(
-            timing_info.rateRefresh.uiDenominator as u64,
-            timing_info.rateRefresh.uiNumerator as u64,
-        ))
-    } else {
-        Ok(interval)
-    }
+    Ok(refresh_interval(&timing_info, *QPC_TICKS_PER_SECOND))
 }
 
-#[inline]
-fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Duration {
-    let ticks_per_microsecond = ticks_per_second / 1_000_000;
-    Duration::from_micros(counts / ticks_per_microsecond)
+fn refresh_interval(timing: &DWM_TIMING_INFO, frequency: u64) -> Duration {
+    // DWM has reported a qpcRefreshPeriod of 60 ticks. In that case use the
+    // refresh rate in frames per second, inverted to seconds per frame.
+    retrieve_duration(timing.qpcRefreshPeriod, frequency)
+        .or_else(|| {
+            retrieve_duration(
+                timing.rateRefresh.uiDenominator.into(),
+                timing.rateRefresh.uiNumerator.into(),
+            )
+        })
+        .unwrap_or(DEFAULT_VSYNC_INTERVAL)
+}
+
+fn retrieve_duration(counts: u64, ticks_per_second: u64) -> Option<Duration> {
+    if counts > ticks_per_second {
+        return None;
+    }
+
+    // Scale before dividing. The frequency may be below one MHz or fractional
+    // in MHz. Reject implausible intervals before narrowing or sleeping.
+    let micros = (u128::from(counts) * 1_000_000).checked_div(ticks_per_second.into())?;
+    (micros >= VSYNC_INTERVAL_THRESHOLD.as_micros()).then(|| Duration::from_micros(micros as u64))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn timing(period: u64, numerator: u32, denominator: u32) -> DWM_TIMING_INFO {
+        let mut timing = DWM_TIMING_INFO {
+            qpcRefreshPeriod: period,
+            ..Default::default()
+        };
+        timing.rateRefresh.uiNumerator = numerator;
+        timing.rateRefresh.uiDenominator = denominator;
+        timing
+    }
+
+    #[test]
+    fn qpc_frequency_need_not_be_a_whole_number_of_mhz() {
+        assert_eq!(
+            refresh_interval(&timing(240_000, 120, 1), 14_400_000),
+            Duration::from_micros(16_666)
+        );
+    }
+
+    #[test]
+    fn implausible_qpc_period_uses_the_fractional_refresh_rate() {
+        for period in [60, 10_000_001] {
+            assert_eq!(
+                refresh_interval(&timing(period, 60_000, 1001), 10_000_000),
+                Duration::from_micros(16_683)
+            );
+        }
+    }
+
+    #[test]
+    fn one_second_is_valid_but_missing_timing_uses_the_default() {
+        assert_eq!(
+            refresh_interval(&timing(10_000_000, 0, 0), 10_000_000),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            refresh_interval(&timing(0, 0, 0), 0),
+            DEFAULT_VSYNC_INTERVAL
+        );
+    }
+
     #[test]
     fn successful_compositor_wait_reports_native_callback() {
         let provider = VSyncProvider {
-            interval: Duration::ZERO,
+            interval: std::cell::Cell::new(Duration::ZERO),
+            asked: std::cell::Cell::new(Instant::now()),
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 true
@@ -154,7 +238,8 @@ mod tests {
     #[test]
     fn failed_compositor_wait_reports_local_schedule_even_after_threshold() {
         let provider = VSyncProvider {
-            interval: Duration::ZERO,
+            interval: std::cell::Cell::new(Duration::ZERO),
+            asked: std::cell::Cell::new(Instant::now()),
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 false

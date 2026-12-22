@@ -172,8 +172,9 @@ struct AbsoluteLayout {
 /// a reused node's style, children and measure function are always brought up to date.
 #[derive(Default)]
 struct LayoutScope {
-    /// How many of `nodes` were requested this frame.
+    /// How many of `nodes` were requested in `frame`.
     requested: usize,
+    frame: u64,
     nodes: SmallVec<[NodeId; 4]>,
 }
 
@@ -186,9 +187,10 @@ struct CachedNode {
     stretched: bool,
 }
 
-#[derive(Default)]
 struct LayoutCache {
     scopes: FxHashMap<PathHash, LayoutScope>,
+    /// Scopes requested for the first time during the current frame.
+    requested_scopes: Vec<PathHash>,
     nodes: SecondaryMap<DefaultKey, CachedNode>,
     /// Nodes no element requested last frame, detached from the tree. A request that
     /// misses reuses one before allocating, and those still unused at the end of this
@@ -197,6 +199,19 @@ struct LayoutCache {
     frame: u64,
     /// Scale factor Taffy's cached device-pixel styles and measurements were computed at.
     scale_factor: Option<f32>,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            scopes: FxHashMap::default(),
+            requested_scopes: Vec::new(),
+            nodes: SecondaryMap::new(),
+            free_nodes: Vec::new(),
+            frame: 1,
+            scale_factor: None,
+        }
+    }
 }
 
 fn node_key(id: NodeId) -> DefaultKey {
@@ -251,13 +266,26 @@ impl TaffyLayoutEngine {
         self.taffy.total_node_count()
     }
 
-    /// Ends the frame: nodes that weren't requested during it are evicted.
+    /// Ends a full frame: nodes that weren't requested during it are evicted.
     pub(crate) fn clear(&mut self) {
         self.cache
-            .evict_unrequested(&mut self.taffy, &mut self.contexts);
+            .evict_unrequested(&mut self.taffy, &mut self.contexts, None);
         self.absolute_layouts.clear();
         self.mirror_widths.clear();
         self.computed_layouts.clear();
+    }
+
+    /// Ends a frame where reused cached views kept their layout nodes: evicts only
+    /// unrequested nodes from scopes requested this frame or explicitly dropped.
+    pub(crate) fn clear_dropping(&mut self, dropped: &[PathHash]) {
+        self.cache
+            .evict_unrequested(&mut self.taffy, &mut self.contexts, Some(dropped));
+        self.absolute_layouts.clear();
+        self.computed_layouts.clear();
+    }
+
+    pub(crate) fn requested_scope_count(&self) -> usize {
+        self.cache.requested_scopes.len()
     }
 
     pub(crate) fn request_layout(
@@ -335,7 +363,13 @@ impl TaffyLayoutEngine {
         let cache = &mut self.cache;
 
         let frame = cache.frame;
-        let scope = cache.scopes.entry(scope).or_default();
+        let scope_hash = scope;
+        let scope = cache.scopes.entry(scope_hash).or_default();
+        if scope.frame != frame {
+            scope.frame = frame;
+            scope.requested = 0;
+            cache.requested_scopes.push(scope_hash);
+        }
         let ordinal = scope.requested;
         scope.requested += 1;
         let id = if let Some(&id) = scope.nodes.get(ordinal) {
@@ -665,17 +699,13 @@ impl TaffyLayoutEngine {
     //    guaranteed.
     //
     // We apply absolute edge rounding for each element's outer box in
-    // post-layout rounding to preserve closure. Border and padding widths
-    // are not touched by post-layout rounding; they keep their pre-layout
-    // rounded value so that they remain stable under translation.
+    // post-layout rounding to preserve closure. Absolute border and padding
+    // lengths keep their pre-layout snapped values regardless of position.
     //
-    // This gives both closure and translation stability in the case that
-    // all local metrics are integer device-pixel lengths. Pre-layout
-    // rounding covers that in most cases. The exception is metrics
-    // resolved by layout relationships, such as percentages. Outer box
-    // edges will still close globally, and painted border widths are still
-    // snapped independently, but the raw content-box origin can carry a
-    // 1dp residual into descendants.
+    // The distance between snapped edges can nevertheless differ from
+    // the resolved padding by a device pixel. For example, -0.5 and 1.5
+    // snap to 0 and 1. Scroll containers and lists use these distances
+    // so their content bounds agree with the snapped positions of children.
 
     /// 3Efiles: whether a node is mirrored in a right-to-left layout: all but an absolutely positioned one with a left or
     /// right offset of its own, which keeps its physical place, as in CSS (see rtl.rs).
@@ -707,6 +737,22 @@ impl TaffyLayoutEngine {
 
     pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         self.absolute_layout(id, scale_factor).bounds
+    }
+
+    pub(crate) fn snapped_padding(&mut self, id: LayoutId, scale_factor: f32) -> Edges<Pixels> {
+        let origin = self.absolute_layout(id, scale_factor).outer_origin;
+        let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
+        let far = origin + Point::from(Size::from(layout.size));
+        let padding = layout.padding;
+        let span = |start, end| {
+            Pixels((round_half_toward_zero(end) - round_half_toward_zero(start)) / scale_factor)
+        };
+        Edges {
+            top: span(origin.y, origin.y + padding.top),
+            right: span(far.x - padding.right, far.x),
+            bottom: span(far.y - padding.bottom, far.y),
+            left: span(origin.x, origin.x + padding.left),
+        }
     }
 
     fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
@@ -751,18 +797,45 @@ impl LayoutCache {
         &mut self,
         taffy: &mut TaffyTree,
         contexts: &mut SecondaryMap<DefaultKey, NodeContext>,
+        dropped: Option<&[PathHash]>,
     ) {
         for id in self.free_nodes.drain(..) {
             self.nodes.remove(node_key(id));
             taffy.remove(id).expect(EXPECT_MESSAGE);
         }
 
+        let frame = self.frame;
         let free_nodes = &mut self.free_nodes;
-        self.scopes.retain(|_, scope| {
-            let requested = std::mem::take(&mut scope.requested);
-            free_nodes.extend(scope.nodes.drain(requested..));
-            requested > 0
-        });
+        match dropped {
+            Some(dropped) => {
+                for scope_hash in self.requested_scopes.iter().chain(dropped) {
+                    let Some(scope) = self.scopes.get_mut(scope_hash) else {
+                        continue;
+                    };
+                    let requested = if scope.frame == frame {
+                        scope.requested
+                    } else {
+                        0
+                    };
+                    free_nodes.extend(scope.nodes.drain(requested..));
+                    if requested == 0 {
+                        self.scopes.remove(scope_hash);
+                    }
+                }
+            }
+            None => {
+                self.scopes.retain(|_, scope| {
+                    let requested = if scope.frame == frame {
+                        scope.requested
+                    } else {
+                        0
+                    };
+                    free_nodes.extend(scope.nodes.drain(requested..));
+                    requested > 0
+                });
+            }
+        }
+        self.requested_scopes.clear();
 
         // Every node an element requested this frame had its children set to nodes also
         // requested this frame, so an unrequested node's parent is unrequested too (or it
@@ -1396,6 +1469,57 @@ mod tests {
             _: &mut App,
         ) {
         }
+    }
+
+    /// Right to left, the children of a row stand mirrored inside it (the first at the right), and an absolutely positioned
+    /// element with a left offset keeps its physical place.
+    #[crate::test]
+    fn a_right_to_left_layout_mirrors_a_row(cx: &mut TestAppContext) {
+        let row = || {
+            frame(|_| {
+                div()
+                    .w(px(800.))
+                    .flex()
+                    .flex_row()
+                    .child(
+                        div()
+                            .w(px(100.))
+                            .h(px(10.))
+                            .debug_selector(|| "first".into()),
+                    )
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h(px(10.))
+                            .debug_selector(|| "second".into()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(30.))
+                            .w(px(10.))
+                            .h(px(10.))
+                            .debug_selector(|| "caret".into()),
+                    )
+                    .into_any_element()
+            })
+        };
+        let x_of = |window: &Window| {
+            let x = |name: &str| {
+                window
+                    .rendered_frame
+                    .debug_bounds
+                    .get(name)
+                    .map(|b| f32::from(b.origin.x))
+            };
+            (x("first"), x("second"), x("caret"))
+        };
+        crate::set_layout_rtl(true);
+        let seen = assert_frames_match_uncached_with(cx, vec![row()], |_| {}, x_of);
+        assert_eq!(seen[0][0], (Some(700.), Some(500.), Some(30.)));
+        crate::set_layout_rtl(false);
+        let ltr = assert_frames_match_uncached_with(cx, vec![row()], |_| {}, x_of);
+        assert_eq!(ltr[0][0], (Some(0.), Some(100.), Some(30.)));
     }
 
     #[crate::test]
