@@ -643,8 +643,10 @@ impl QueuedEvents {
     pub fn raise(self) {
         for event in self.0 {
             match event {
+                // rf-gpui: an event for an element whose window is already gone fails; that is no
+                // reason to end the application (rustyfiles issue 4827), so a failure is dropped
                 QueuedEvent::Simple { element, event_id } => {
-                    unsafe { UiaRaiseAutomationEvent(&element, event_id) }.unwrap();
+                    let _ = unsafe { UiaRaiseAutomationEvent(&element, event_id) };
                 }
                 QueuedEvent::PropertyChanged {
                     element,
@@ -652,15 +654,14 @@ impl QueuedEvents {
                     old_value,
                     new_value,
                 } => {
-                    unsafe {
+                    let _ = unsafe {
                         UiaRaiseAutomationPropertyChangedEvent(
                             &element,
                             property_id,
                             &old_value,
                             &new_value,
                         )
-                    }
-                    .unwrap();
+                    };
                 }
             }
         }

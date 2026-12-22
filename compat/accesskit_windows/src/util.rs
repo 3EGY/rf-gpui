@@ -376,8 +376,11 @@ pub(crate) fn not_supported() -> Error {
 pub(crate) fn client_top_left(hwnd: WindowHandle) -> Point {
     let mut result = POINT::default();
     // If ClientToScreen fails, that means the window is gone.
-    // That's an unexpected condition, so we should fail loudly.
-    unsafe { ClientToScreen(hwnd.0, &mut result) }.unwrap();
+    // rf-gpui: not a panic. A UI Automation client (a screen reader, or any program that reads
+    // other windows through UIA) can ask about a window while it is being destroyed, and the
+    // unwrap took the whole application down (rustyfiles issue 4827: three times a day, HRESULT
+    // 0x80070578). The origin of a window that is gone is answered as (0, 0).
+    let _ = unsafe { ClientToScreen(hwnd.0, &mut result) };
     Point::new(result.x.into(), result.y.into())
 }
 
