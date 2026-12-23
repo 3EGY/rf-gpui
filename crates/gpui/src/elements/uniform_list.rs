@@ -487,10 +487,15 @@ impl Element for UniformList {
                                 AvailableSpace::Definite(longest_item_size.height),
                             );
                             let item_size = item.layout_as_root(available_space, window, cx);
-                            // 3Efiles: each row is laid out on its own, so the mirroring of the layout does not reach it: right to
-                            // left, a row narrower than the list stands at the list's right end, under a header that does
-                            let item_origin = if window.is_layout_rtl() && item_size.width < padded_bounds.size.width {
-                                item_origin + point(padded_bounds.size.width - item_size.width, Pixels::ZERO)
+                            // 3Efiles: each row is laid out on its own, so the mirroring of the layout does not reach it. Right to
+                            // left a row stands at the list's right end, under a header that does: a narrow one, and a wide one too,
+                            // which runs out past the left edge (it started at the left before, and its start, an Arabic row's
+                            // Name, ran out past the right edge). Scrolled sideways, the rows move right to bring that part in.
+                            let item_origin = if window.is_layout_rtl() {
+                                point(
+                                    padded_bounds.right() - item_size.width - offset.x,
+                                    item_origin.y,
+                                )
                             } else {
                                 item_origin
                             };

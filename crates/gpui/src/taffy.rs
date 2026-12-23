@@ -714,23 +714,35 @@ impl TaffyLayoutEngine {
         !(style.position == taffy::style::Position::Absolute && (!style.inset.left.is_auto() || !style.inset.right.is_auto()))
     }
 
-    /// 3Efiles: the width a parent's children are mirrored across: its own, or that of its content when the content is wider
-    /// (a row that scrolls sideways), so what scrolls stays where the scrolling reaches it. Taffy's content size is not built
-    /// here (its `content_size` feature is off), so the content's right edge is read from the children themselves.
+    /// 3Efiles: the width a parent's children are mirrored across. As in CSS (and upstream's mirroring), that is the parent's own
+    /// width: a child wider than its parent stands at the parent's right edge and runs out past its left one. Measured across its
+    /// content, as before, the start of an Arabic row (a list's Name column, a header's first columns) ran out past the right edge
+    /// of the box that clips it, and the place moved each time the content was measured again, so the layout jumped between the
+    /// left and the right. Only a box that scrolls sideways is still mirrored across its content, so that its scrolling, which
+    /// counts from the left, still reaches all of it. Taffy's content size is not built here (its `content_size` feature is off),
+    /// so the content's right edge is read from the children themselves.
     fn mirror_width(&mut self, parent: LayoutId) -> f32 {
         if let Some(width) = self.mirror_widths.get(&parent) {
             return *width;
         }
         let layout = self.taffy.layout(parent.into()).expect(EXPECT_MESSAGE);
         let (own, end) = (layout.size.width, layout.padding.right + layout.border.right);
-        let mut content: f32 = 0.;
-        if let Ok(children) = self.taffy.children(parent.into()) {
-            for child in children {
-                let Ok(child_layout) = self.taffy.layout(child) else { continue };
-                content = content.max(child_layout.location.x + child_layout.size.width);
+        let scrolls = self
+            .taffy
+            .style(parent.into())
+            .is_ok_and(|style| style.overflow.x == taffy::style::Overflow::Scroll);
+        let width = if scrolls {
+            let mut content: f32 = 0.;
+            if let Ok(children) = self.taffy.children(parent.into()) {
+                for child in children {
+                    let Ok(child_layout) = self.taffy.layout(child) else { continue };
+                    content = content.max(child_layout.location.x + child_layout.size.width);
+                }
             }
-        }
-        let width = own.max(content + end);
+            own.max(content + end)
+        } else {
+            own
+        };
         self.mirror_widths.insert(parent, width);
         width
     }
